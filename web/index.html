@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>TRANSFER.EXE</title>
+<link rel="icon" href="/assets/favicon.svg" type="image/svg+xml" />
+<link rel="stylesheet" href="/assets/style.css" />
+</head>
+<body class="scanlines">
+<canvas id="rain"></canvas>
+<div class="wrap">
+  <header>
+    <div class="logo">TRANSFER.EXE</div>
+    <div class="controls">
+      <button class="btn secondary" id="muteBtn" aria-label="Mute audio">MUTE</button>
+      <input type="range" class="vol-slider" id="volSlider" min="0" max="1" step="0.01" value="0.3" aria-label="Volume" />
+    </div>
+  </header>
+  <div class="accent-bar" id="accentRow">
+    <span class="muted">ACCENT:</span>
+    <span class="accent-chip" role="button" tabindex="0" aria-label="Green accent" data-accent="green" style="background:#39ff14" title="green"></span>
+    <span class="accent-chip" role="button" tabindex="0" aria-label="Amber accent" data-accent="amber" style="background:#ffb000" title="amber"></span>
+    <span class="accent-chip" role="button" tabindex="0" aria-label="Cyan accent" data-accent="cyan" style="background:#00e5ff" title="cyan"></span>
+    <span class="accent-chip" role="button" tabindex="0" aria-label="Magenta accent" data-accent="magenta" style="background:#ff2bd6" title="magenta"></span>
+    <span class="accent-chip" role="button" tabindex="0" aria-label="White accent" data-accent="white" style="background:#e6e6e6" title="white"></span>
+    <input type="color" id="customAccent" value="#39ff14" title="custom" aria-label="Custom accent color" style="width:22px;height:22px;border:0;padding:0;background:none;cursor:pointer" />
+  </div>
+  <div class="lane-status" id="laneStatus">UPLOAD: ... | DOWNLOAD: ...</div>
+
+  <h1 class="glitch" data-text="SEND ONE FILE FAST.">SEND ONE FILE FAST.</h1>
+  <div class="sub">No sign-up. Up to 10 GB. Link expires in 7 days. Possession = access.</div>
+
+  <div class="drop" id="drop">
+    <div class="big">[ DROP ONE FILE HERE ]</div>
+    <div class="hint">or click to choose - max 10 GB - single file only</div>
+  </div>
+  <input type="file" id="fileInput" hidden />
+
+  <div class="expiry" id="expiryRow" role="group" aria-label="Link expiry">
+    <span class="muted">LINK EXPIRES:</span>
+    <button class="seg" type="button" data-days="1" aria-pressed="false">[ 1 DAY ]</button>
+    <button class="seg" type="button" data-days="3" aria-pressed="false">[ 3 DAYS ]</button>
+    <button class="seg active" type="button" data-days="7" aria-pressed="true">[ 7 DAYS ]</button>
+  </div>
+
+  <div class="panel" id="filePanel" style="display:none">
+    <h2>SELECTED FILE</h2>
+    <div class="file">
+      <div class="icon">&gt;</div>
+      <div>
+        <div class="name" id="fileName">-</div>
+        <div class="meta" id="fileMeta">-</div>
+        <div class="bar"><span id="fileBar" style="width:0%"></span></div>
+      </div>
+      <div class="muted" id="filePct">0%</div>
+    </div>
+    <div class="muted" id="speedLine" style="margin-top:8px">-</div>
+  </div>
+
+  <div class="queued" id="queuePanel" style="display:none" aria-live="polite">
+    <h2>QUEUE</h2>
+    <div class="queue-rank" id="queueRank">QUEUE: you are #1 of 1</div>
+    <div class="queue-eta" id="queueEta">calculating...</div>
+    <div class="queue-cursor" aria-hidden="true">█</div>
+    <div class="muted" id="queueMsg">Another transfer is running. You start automatically. Keep this tab open.</div>
+    <div class="row" style="margin-top:12px">
+      <button class="btn secondary" id="queueCancel">[ CANCEL ]</button>
+    </div>
+  </div>
+
+  <div class="row" style="margin-top:16px">
+    <button class="btn" id="uploadBtn" disabled>[ UPLOAD ]</button>
+    <button class="btn secondary" id="cancelBtn" style="display:none">[ CANCEL ]</button>
+  </div>
+
+  <div class="share" id="shareCard" style="display:none; margin-top:24px">
+    <h2>LINK READY</h2>
+    <div class="url" id="shareUrl">-</div>
+    <div id="qrWrap"></div>
+    <div class="row" style="margin-top:12px; justify-content:center">
+      <button class="btn" id="copyBtn">[ COPY LINK ]</button>
+    </div>
+    <div class="muted center" id="shareMeta" style="margin-top:8px">-</div>
+    <div class="row" style="margin-top:12px; justify-content:center">
+      <button class="btn secondary" id="resetBtn">[ UPLOAD MORE ]</button>
+    </div>
+  </div>
+  <footer class="site-foot">TRANSFER.EXE <span class="muted">{{VERSION}}</span></footer>
+</div>
+
+<div class="toast" id="toast" style="display:none"></div>
+
+<script src="/assets/qrcode.min.js"></script>
+<script src="/assets/theme.js"></script>
+<script src="/assets/audio.js"></script>
+<script src="/assets/queue.js"></script>
+<script src="/assets/app.js"></script>
+</body>
+</html>

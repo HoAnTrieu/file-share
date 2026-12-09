@@ -1,0 +1,12 @@
+.git
+data
+data-*
+tests
+understand
+transfer.exe
+transfer-linux
+transfer.port
+
+dist
+.env
+*.env

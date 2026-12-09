@@ -1,0 +1,33 @@
+# Local runtime state
+transfer.port
+data/
+data-*/
+console.out
+console.err
+*.log
+
+# Build outputs and release artifacts
+dist/
+*.exe
+*.zip
+transfer-linux
+
+# Secrets / local config
+.env
+*.env
+
+# Internal notes and local test output
+understand/
+previous_promt.txt
+tests/raw_shots/
+tests/audit_*
+tests/*.png
+tests/*.webp
+
+# Editor / OS files
+.idea/
+.vscode/
+*.suo
+*.user
+.DS_Store
+Thumbs.db

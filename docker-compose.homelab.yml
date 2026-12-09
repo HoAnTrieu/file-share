@@ -1,0 +1,35 @@
+services:
+  transfer:
+    # Use after the image is published to Docker Hub.
+    # Set DOCKERHUB_USER to your Docker Hub username, e.g.:
+    #   DOCKERHUB_USER=alice docker compose -f docker-compose.homelab.yml up -d
+    # image: USERNAME/transfer-exe:latest
+    image: ${DOCKERHUB_USER:?set DOCKERHUB_USER}/transfer-exe:${TRANSFER_TAG:-latest}
+    container_name: transfer
+    restart: unless-stopped
+    read_only: true
+    user: "65532:65532"
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    pids_limit: 256
+    ports:
+      - "${PORT:-18080}:18080"
+    volumes:
+      - transfer_data:/data
+    environment:
+      - ADMIN_TOKEN=${ADMIN_TOKEN:-}
+      - PUBLIC_URL=${PUBLIC_URL:-}
+      - TRUST_PROXY=${TRUST_PROXY:-0}
+      - MAX_UPLOADS=${MAX_UPLOADS:-1}
+      - MAX_DOWNLOADS=${MAX_DOWNLOADS:-1}
+      - HEALTHCHECK_URL=http://127.0.0.1:18080/api/healthz
+    healthcheck:
+      test: ["CMD", "/transfer", "-healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+volumes:
+  transfer_data:
