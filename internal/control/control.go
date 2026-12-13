@@ -211,7 +211,8 @@ func (c *Controller) startWithListenerLocked(ln net.Listener) {
 	if strings.HasSuffix(c.addr, ":0") {
 		c.addr = ln.Addr().String()
 	}
-	srv := &http.Server{Handler: c.handler}
+	srv := &http.Server{Handler: c.handler,
+		ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second, MaxHeaderBytes: 1 << 20}
 	done := make(chan struct{})
 	c.ln = ln
 	c.srv = srv

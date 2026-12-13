@@ -19,16 +19,16 @@
   </header>
   <h1 class="glitch" data-text="DOWNLOAD FILE.">DOWNLOAD FILE.</h1>
   <div class="panel" id="infoPanel">
-    <div class="muted" id="statusLine">Loading...</div>
+    <div class="muted" id="statusLine" role="status" aria-live="polite">Loading...</div>
   </div>
-  <div class="accent-bar" id="accentRow">
+  <div class="accent-bar" id="accentRow" role="group" aria-label="Accent color">
     <span class="muted">ACCENT:</span>
     <span class="accent-chip" role="button" tabindex="0" aria-label="Green accent" data-accent="green" style="background:#39ff14"></span>
     <span class="accent-chip" role="button" tabindex="0" aria-label="Amber accent" data-accent="amber" style="background:#ffb000"></span>
     <span class="accent-chip" role="button" tabindex="0" aria-label="Cyan accent" data-accent="cyan" style="background:#00e5ff"></span>
     <span class="accent-chip" role="button" tabindex="0" aria-label="Magenta accent" data-accent="magenta" style="background:#ff2bd6"></span>
     <span class="accent-chip" role="button" tabindex="0" aria-label="White accent" data-accent="white" style="background:#e6e6e6"></span>
-    <input type="color" id="customAccent" value="#39ff14" aria-label="Custom accent color" style="width:22px;height:22px;border:0;padding:0;background:none;cursor:pointer" />
+    <input type="color" id="customAccent" value="#39ff14" aria-label="Custom accent color" />
   </div>
   <div class="lane-status" id="laneStatus">UPLOAD: ... | DOWNLOAD: ...</div>
   <div id="downloadArea"></div>
@@ -47,7 +47,7 @@
   </div>
   <footer class="site-foot">TRANSFER.EXE <span class="muted">{{VERSION}}</span></footer>
 </div>
-<div class="toast" id="toast" style="display:none"></div>
+<div class="toast" id="toast" role="status" aria-live="polite" style="display:none"></div>
 <dialog class="confirm-dialog" id="leaveConfirm" aria-labelledby="leaveTitle" aria-describedby="leaveDetail">
   <h2 id="leaveTitle">Download in progress. Leave this page?</h2>
   <div class="muted" id="leaveDetail">Your download will stop.</div>

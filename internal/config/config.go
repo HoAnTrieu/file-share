@@ -18,9 +18,10 @@ type Config struct {
 	// Only enable when the server sits behind a proxy you control.
 	TrustProxy bool
 	// Queue lane capacities, 1-4.
-	MaxUploads   int
-	MaxDownloads int
-	Version      string
+	MaxUploads      int
+	MaxDownloads    int
+	Version         string
+	CompressionMode string // "auto" enables optional gzip uploads; default is off.
 }
 
 // EnvInt returns an environment integer clamped to [min,max], or def when the

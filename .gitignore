@@ -27,6 +27,7 @@ tests/*.webp
 # Editor / OS files
 .idea/
 .vscode/
+.opencode/
 *.suo
 *.user
 .DS_Store

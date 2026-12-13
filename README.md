@@ -56,11 +56,11 @@ docker compose up -d --build
 
 Open **http://localhost:8080**. Data lives in the `transfer_data` volume.
 Copy `.env.example` to `.env` to change `PORT`, `PUBLIC_URL`, or lane capacity.
-For a published image, see `docker-compose.homelab.yml`.
+For the published Linux/amd64 release-candidate image, see `docker-compose.casaos.yml`. Other architectures can build from source until a multi-arch image is published.
 
 ### Windows
 
-Download `TRANSFER-EXE-<version>-win64.zip` from Releases.
+Download `TRANSFER-EXE-<version>-win64.zip` from Releases. The v2.0.0-rc.1 archive is a prerelease; back up your data before upgrading, especially if you have tested `COMPRESS=auto`.
 
 - `install.bat` — administrator install to `%ProgramFiles%\TransferExe`, data in `%ProgramData%\TransferExe\data`, firewall rule, shortcuts.
 - `start.bat` — portable mode; data stays in `.\data` next to the exe.
@@ -75,17 +75,34 @@ go run . --port 8080
 
 ## Configuration
 
+### Linux / CasaOS CLI dashboard
+
+The Linux image includes an optional, read-only Matrix-style terminal status
+view. It connects over a private socket under `/data` to the running server;
+it does not open a new network port or require an admin token:
+
+```bash
+docker exec -it transfer /transfer --dashboard       # live; Ctrl+C closes the view only
+docker exec transfer /transfer --dashboard-once       # one plain snapshot for scripts
+```
+
+Use the same `--data` directory as the running container if you changed the
+default. `docker logs transfer` remains the place for full server logs.
+
 | Variable | Default | Meaning |
 |---|---|---|
 | `PORT` | `8080` | Docker Compose host port; maps to container port `18080`. |
 | `PUBLIC_URL` | empty | Base URL used in share links. Empty uses the browser's address. |
 | `MAX_UPLOADS` | `1` | Upload lane capacity, 1–4. |
 | `MAX_DOWNLOADS` | `1` | Download lane capacity, 1–4. |
+| `COMPRESS` | `off` | `auto` offers optional gzip for compressible uploads in supporting browsers; stored gzip parts save disk and transfer bytes. Raw clients still work. |
 | `ADMIN_TOKEN` | empty | Optional bearer token for `/api/admin/uploads`. |
 | `TRUST_PROXY` | `0` | Set `1` behind a reverse proxy to trust `X-Forwarded-For` / `X-Real-IP`. |
 | `DATA_DIR` | `/data` | Container data directory. |
 | `LISTEN` / `--listen` | `0.0.0.0:18080` | Source server listen address. |
 | `--port` | `18080` source / `8080` exe | Listen port shortcut. |
+
+Back up the database and blobs before enabling compression: uploads stored with gzip require this server version and cannot be served by the v1.0.0 binary after a rollback. The default is deliberately `off`. For CasaOS and Docker Hub publishing, see [DEPLOY.md](DEPLOY.md).
 
 ## LAN, firewall and proxies
 
@@ -108,6 +125,7 @@ Set `TRUST_PROXY=1` so per-IP rate limiting sees the client, not the proxy. The 
 ## How it works
 
 1. The browser creates an upload session and sends 4 MB parts; the server verifies and stores each part.
+   With `COMPRESS=auto`, supported browsers probe and gzip compressible files on upload. Downloads remain byte-identical, including resumed ranges: normal browser responses are raw, while API clients can request stored gzip bytes with `Accept-Encoding: gzip` and `X-Transfer-Accept-Compressed: gzip` on a full GET. Already-compressed media stays raw.
 2. Upload status returns received parts, so a retry or refresh resumes where it stopped.
 3. Completed transfers stream out with `Range` support; a full body frees the download slot immediately, an interrupted one keeps a 30 s resume grace.
 4. Each lane is FIFO with rank/ETA; waiting clients poll, auto-start, or cancel their ticket.

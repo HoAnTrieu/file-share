@@ -87,6 +87,7 @@ func main() {
 		MaxUploads:         config.EnvInt("MAX_UPLOADS", 1, 1, 4),
 		MaxDownloads:       config.EnvInt("MAX_DOWNLOADS", 1, 1, 4),
 		Version:            version,
+		CompressionMode:    os.Getenv("COMPRESS"),
 	}
 
 	tracker := status.New()

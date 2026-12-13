@@ -1,10 +1,10 @@
 // UI accent color (background stays near-black always)
 const ACCENT_PRESETS = {
-  green:   {accent:"#39ff14", accent2:"#00ff41", fg:"#b6ffb6", dim:"#5fa85f"},
-  amber:   {accent:"#ffb000", accent2:"#ffcc33", fg:"#ffe0a3", dim:"#b8860b"},
-  cyan:    {accent:"#00e5ff", accent2:"#66f0ff", fg:"#b3f0ff", dim:"#00838f"},
-  magenta: {accent:"#ff2bd6", accent2:"#ff6fe6", fg:"#ffc2f0", dim:"#a0006b"},
-  white:   {accent:"#e6e6e6", accent2:"#ffffff", fg:"#f0f0f0", dim:"#888888"},
+  green:   {accent:"#39ff14", accent2:"#00ff41", fg:"#b6ffb6", dim:"#8ee68e"},
+  amber:   {accent:"#ffb000", accent2:"#ffcc33", fg:"#ffe0a3", dim:"#e3b64c"},
+  cyan:    {accent:"#00e5ff", accent2:"#66f0ff", fg:"#b3f0ff", dim:"#66cbd6"},
+  magenta: {accent:"#ff2bd6", accent2:"#ff6fe6", fg:"#ffc2f0", dim:"#ed86c9"},
+  white:   {accent:"#e6e6e6", accent2:"#ffffff", fg:"#f0f0f0", dim:"#b8b8b8"},
 };
 
 function applyAccent(nameOrHex) {

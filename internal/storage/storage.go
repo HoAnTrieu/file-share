@@ -23,6 +23,7 @@ const (
 )
 
 var ErrInvalidExpiry = errors.New("expiryDays must be 1, 3 or 7")
+var ErrDownloadLimit = errors.New("download limit reached")
 
 func ValidExpiryDays(d int) bool { return d == 1 || d == 3 || d == 7 }
 
@@ -41,12 +42,20 @@ type Upload struct {
 	Checksum      string
 }
 
+// EncodingRaw is the encoding label stored for plain, unprocessed parts.
+const EncodingRaw = "raw"
+
 type Part struct {
 	UploadID string
 	PartNo   int
 	Size     int64
 	Checksum string
 	Path     string
+	// StoredSize is the number of bytes the part occupies on disk. It equals
+	// Size for raw parts and may differ for encoded ones.
+	StoredSize int64
+	// Encoding identifies how the part is stored, e.g. "raw" or "gzip".
+	Encoding string
 }
 
 // CleanupResult reports what a cleanup pass removed.
@@ -114,6 +123,8 @@ func migrate(db *sql.DB) error {
 			upload_id TEXT NOT NULL,
 			part_no INTEGER NOT NULL,
 			size INTEGER NOT NULL,
+			stored_size INTEGER NOT NULL DEFAULT 0,
+			encoding TEXT NOT NULL DEFAULT 'raw',
 			checksum TEXT,
 			path TEXT NOT NULL,
 			PRIMARY KEY (upload_id, part_no),
@@ -133,8 +144,18 @@ func migrate(db *sql.DB) error {
 	if err := ensureColumn(db, "uploads", "updated_at", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err
 	}
+	// Upgrade part rows created before storage encoding was tracked: legacy
+	// parts are stored raw and occupy exactly their logical size on disk.
+	if err := ensureColumn(db, "parts", "stored_size", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := ensureColumn(db, "parts", "encoding", "TEXT NOT NULL DEFAULT 'raw'"); err != nil {
+		return err
+	}
 	db.Exec(`UPDATE uploads SET expiry_days=7 WHERE expiry_days NOT IN (1,3,7)`)
 	db.Exec(`UPDATE uploads SET updated_at=created_at WHERE updated_at=0`)
+	db.Exec(`UPDATE parts SET stored_size=size WHERE stored_size<=0`)
+	db.Exec(`UPDATE parts SET encoding='raw' WHERE encoding IS NULL OR encoding=''`)
 	return nil
 }
 
@@ -280,14 +301,29 @@ func (s *Store) TouchUpload(id string) {
 	s.db.Exec(`UPDATE uploads SET updated_at=? WHERE id=?`, s.clock().Unix(), id)
 }
 
+// AddPart records a part stored verbatim (encoding "raw").
 func (s *Store) AddPart(uploadID string, partNo int, size int64, checksum, path string) error {
+	return s.AddEncodedPart(uploadID, partNo, size, size, EncodingRaw, checksum, path)
+}
+
+// AddEncodedPart records a part whose on-disk form differs from its logical
+// size. storedSize is the number of bytes written to path; encoding names the
+// transform applied ("raw" when none). Empty encoding and non-positive
+// storedSize fall back to raw semantics so older callers stay correct.
+func (s *Store) AddEncodedPart(uploadID string, partNo int, size, storedSize int64, encoding, checksum, path string) error {
+	if encoding == "" {
+		encoding = EncodingRaw
+	}
+	if storedSize <= 0 {
+		storedSize = size
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(`INSERT INTO parts (upload_id,part_no,size,checksum,path) VALUES (?,?,?,?,?)`,
-		uploadID, partNo, size, checksum, path); err != nil {
+	if _, err := tx.Exec(`INSERT INTO parts (upload_id,part_no,size,stored_size,encoding,checksum,path) VALUES (?,?,?,?,?,?,?)`,
+		uploadID, partNo, size, storedSize, encoding, checksum, path); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`UPDATE uploads SET updated_at=? WHERE id=?`, s.clock().Unix(), uploadID); err != nil {
@@ -296,12 +332,24 @@ func (s *Store) AddPart(uploadID string, partNo int, size int64, checksum, path 
 	return tx.Commit()
 }
 
-func (s *Store) GetPart(uploadID string, partNo int) (*Part, error) {
-	row := s.db.QueryRow(`SELECT upload_id,part_no,size,checksum,path FROM parts WHERE upload_id=? AND part_no=?`, uploadID, partNo)
+const partColumns = `upload_id,part_no,size,stored_size,encoding,checksum,path`
+
+// scanPart reads one parts row, normalizing legacy/raw defaults.
+func scanPart(scan func(...any) error) (*Part, error) {
 	p := &Part{}
 	var checksum sql.NullString
-	if err := row.Scan(&p.UploadID, &p.PartNo, &p.Size, &checksum, &p.Path); err != nil {
+	var storedSize sql.NullInt64
+	var encoding sql.NullString
+	if err := scan(&p.UploadID, &p.PartNo, &p.Size, &storedSize, &encoding, &checksum, &p.Path); err != nil {
 		return nil, err
+	}
+	p.StoredSize = p.Size
+	if storedSize.Valid && storedSize.Int64 > 0 {
+		p.StoredSize = storedSize.Int64
+	}
+	p.Encoding = EncodingRaw
+	if encoding.Valid && encoding.String != "" {
+		p.Encoding = encoding.String
 	}
 	if checksum.Valid {
 		p.Checksum = checksum.String
@@ -309,23 +357,24 @@ func (s *Store) GetPart(uploadID string, partNo int) (*Part, error) {
 	return p, nil
 }
 
+func (s *Store) GetPart(uploadID string, partNo int) (*Part, error) {
+	row := s.db.QueryRow(`SELECT `+partColumns+` FROM parts WHERE upload_id=? AND part_no=?`, uploadID, partNo)
+	return scanPart(row.Scan)
+}
+
 func (s *Store) ListParts(uploadID string) ([]Part, error) {
-	rows, err := s.db.Query(`SELECT upload_id,part_no,size,checksum,path FROM parts WHERE upload_id=? ORDER BY part_no`, uploadID)
+	rows, err := s.db.Query(`SELECT `+partColumns+` FROM parts WHERE upload_id=? ORDER BY part_no`, uploadID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []Part
 	for rows.Next() {
-		p := Part{}
-		var checksum sql.NullString
-		if err := rows.Scan(&p.UploadID, &p.PartNo, &p.Size, &checksum, &p.Path); err != nil {
+		p, err := scanPart(rows.Scan)
+		if err != nil {
 			return nil, err
 		}
-		if checksum.Valid {
-			p.Checksum = checksum.String
-		}
-		out = append(out, p)
+		out = append(out, *p)
 	}
 	return out, rows.Err()
 }
@@ -337,13 +386,24 @@ func (s *Store) CompleteUpload(id, checksum string) error {
 }
 
 func (s *Store) IncrementDownload(id string) error {
-	_, err := s.db.Exec(`UPDATE uploads SET download_count=download_count+1 WHERE id=?`, id)
-	return err
+	res, err := s.db.Exec(`UPDATE uploads SET download_count=download_count+1
+		WHERE id=? AND (download_limit=0 OR download_count < download_limit)`, id)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrDownloadLimit
+	}
+	return nil
 }
 
 func (s *Store) uploadBytes(id string) int64 {
 	var n int64
-	s.db.QueryRow(`SELECT COALESCE(SUM(size),0) FROM parts WHERE upload_id=?`, id).Scan(&n)
+	s.db.QueryRow(`SELECT COALESCE(SUM(stored_size),0) FROM parts WHERE upload_id=?`, id).Scan(&n)
 	return n
 }
 
@@ -454,7 +514,7 @@ func (s *Store) cleanupOrphans(now time.Time, res *CleanupResult) {
 		for rows.Next() {
 			var p string
 			rows.Scan(&p)
-			knownParts[filepath.Clean(p)] = true
+			knownParts[normalizedPartPath(p)] = true
 		}
 		rows.Close()
 	}
@@ -510,13 +570,19 @@ func (s *Store) cleanupOrphans(now time.Time, res *CleanupResult) {
 				}
 				continue
 			}
-			if !knownParts[filepath.Clean(fp)] {
+			if !knownParts[normalizedPartPath(fp)] {
 				res.Orphans++
 				res.BytesFreed += info.Size()
 				os.Remove(fp)
 			}
 		}
 	}
+}
+
+func normalizedPartPath(p string) string {
+	// Normalize separators used by either OS without making assumptions about
+	// an absolute path copied to another host.
+	return filepath.Clean(filepath.FromSlash(strings.ReplaceAll(p, "\\", "/")))
 }
 
 func (s *Store) ListUploads() ([]Upload, error) {

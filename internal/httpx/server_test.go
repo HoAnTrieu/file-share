@@ -2,6 +2,8 @@ package httpx
 
 import (
 	"bytes"
+	"compress/gzip"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -14,6 +16,7 @@ import (
 	"time"
 
 	"transfer/internal/config"
+	"transfer/internal/status"
 	"transfer/internal/storage"
 )
 
@@ -101,6 +104,566 @@ func TestRoundTrip(t *testing.T) {
 	got, _ := io.ReadAll(r.Body)
 	if !bytes.Equal(got, data) {
 		t.Fatal("checksum/content mismatch")
+	}
+}
+
+func TestSingleRangeParser(t *testing.T) {
+	for _, tc := range []struct {
+		value         string
+		start, end    int64
+		ranged, valid bool
+	}{
+		{"", 0, 999, false, true},
+		{"bytes=0-99", 0, 99, true, true},
+		{"bytes=500-", 500, 999, true, true},
+		{"bytes=-500", 500, 999, true, true},
+		{"bytes=-5000", 0, 999, true, true},
+		{"bytes=0-0", 0, 0, true, true},
+		{"bytes=900-1500", 900, 999, true, true},
+		{"bytes=0-1,4-5", 0, 0, true, false},
+		{"bytes=abc-10", 0, 0, true, false},
+		{"bytes=800-500", 0, 0, true, false},
+		{"bytes=1000-", 0, 0, true, false},
+		{"bytes=-0", 0, 0, true, false},
+		{"bytes=1-2junk", 0, 0, true, false},
+		{"items=0-1", 0, 0, true, false},
+	} {
+		t.Run(tc.value, func(t *testing.T) {
+			start, end, ranged, valid := parseSingleRange(tc.value, 1000)
+			if start != tc.start || end != tc.end || ranged != tc.ranged || valid != tc.valid {
+				t.Fatalf("got (%d,%d,%v,%v), want (%d,%d,%v,%v)", start, end, ranged, valid, tc.start, tc.end, tc.ranged, tc.valid)
+			}
+		})
+	}
+}
+
+func TestDownloadRangeBytes(t *testing.T) {
+	srv, _ := newTestServer(t)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	data := bytes.Repeat([]byte("0123456789"), 250)
+	create, _ := json.Marshal(map[string]any{"name": "range.txt", "size": len(data), "mime": "text/plain", "expiryDays": 7})
+	resp, err := http.Post(ts.URL+"/api/uploads", "application/json", bytes.NewReader(create))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var session struct {
+		UploadID string `json:"uploadId"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&session); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	for n, off := 1, 0; off < len(data); n, off = n+1, off+1024 {
+		end := off + 1024
+		if end > len(data) {
+			end = len(data)
+		}
+		req, _ := http.NewRequest("PUT", fmt.Sprintf("%s/api/uploads/%s/parts/%d", ts.URL, session.UploadID, n), bytes.NewReader(data[off:end]))
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Body.Close()
+		if r.StatusCode != 204 {
+			t.Fatalf("part %d: %d", n, r.StatusCode)
+		}
+	}
+	resp, err = http.Post(ts.URL+"/api/uploads/"+session.UploadID+"/complete", "application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("complete: %d", resp.StatusCode)
+	}
+	for _, tc := range []struct {
+		hdr          string
+		code         int
+		want         []byte
+		contentRange string
+	}{
+		{"bytes=0-99", 206, data[:100], "bytes 0-99/2500"},
+		{"bytes=500-", 206, data[500:], "bytes 500-2499/2500"},
+		{"bytes=-500", 206, data[2000:], "bytes 2000-2499/2500"},
+		{"bytes=0-0", 206, data[:1], "bytes 0-0/2500"},
+		{"bytes=0-1,4-5", 416, nil, "bytes */2500"},
+		{"bytes=abc-10", 416, nil, "bytes */2500"},
+		{"bytes=900-800", 416, nil, "bytes */2500"},
+	} {
+		req, _ := http.NewRequest("GET", ts.URL+"/api/downloads/"+session.UploadID, nil)
+		req.Header.Set("Range", tc.hdr)
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(r.Body)
+		r.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.StatusCode != tc.code || r.Header.Get("Content-Range") != tc.contentRange || tc.code == 206 && !bytes.Equal(got, tc.want) {
+			t.Fatalf("%s: status=%d content-range=%q body=%q", tc.hdr, r.StatusCode, r.Header.Get("Content-Range"), got)
+		}
+	}
+}
+
+func TestShareLinkProxyHeaders(t *testing.T) {
+	for _, trust := range []bool{false, true} {
+		srv, _ := newTestServer(t)
+		srv.cfg.TrustProxy = trust
+		u, err := srv.st.CreateUploadWithID(srv.st.NewID(), "f.txt", 1, "text/plain", 7)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(srv.st.BlobDir(u.ID)+"/part-000001", []byte("a"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := srv.st.AddPart(u.ID, 1, 1, "", srv.st.BlobDir(u.ID)+"/part-000001"); err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest("POST", "http://transfer.test/api/uploads/"+u.ID+"/complete", nil)
+		req.Header.Set("X-Forwarded-Proto", "https")
+		req.Header.Set("X-Forwarded-Host", "proxy.test")
+		w := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(w, req)
+		want := "http://transfer.test/d/"
+		if trust {
+			want = "https://proxy.test/d/"
+		}
+		if w.Code != 200 || !strings.Contains(w.Body.String(), want) {
+			t.Fatalf("trust=%v: %d %s", trust, w.Code, w.Body.String())
+		}
+	}
+}
+
+func TestCrossOriginDeleteCannotDestroyUpload(t *testing.T) {
+	srv, _ := newTestServer(t)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	_, session := postUpload(t, ts, "cors.txt")
+	id := session["uploadId"].(string)
+	for _, path := range []string{"/api/uploads/" + id, "/api/queue/nonexistent"} {
+		preflight, _ := http.NewRequest(http.MethodOptions, ts.URL+path, nil)
+		preflight.Header.Set("Origin", "https://evil.example")
+		preflight.Header.Set("Access-Control-Request-Method", "DELETE")
+		resp, err := http.DefaultClient.Do(preflight)
+		if err != nil {
+			t.Fatal(err)
+		}
+		methods := resp.Header.Get("Access-Control-Allow-Methods")
+		resp.Body.Close()
+		if strings.Contains(methods, "DELETE") || resp.StatusCode != http.StatusForbidden || resp.Header.Get("Access-Control-Allow-Origin") != "" {
+			t.Fatalf("preflight allowed DELETE: status=%d methods=%q origin=%q", resp.StatusCode, methods, resp.Header.Get("Access-Control-Allow-Origin"))
+		}
+		request, _ := http.NewRequest(http.MethodDelete, ts.URL+path, nil)
+		request.Header.Set("Origin", "https://evil.example")
+		resp, err = http.DefaultClient.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("cross-origin DELETE %s: %d", path, resp.StatusCode)
+		}
+	}
+	if _, err := srv.st.GetUpload(id); err != nil {
+		t.Fatalf("upload deleted by cross-origin request: %v", err)
+	}
+	req, _ := http.NewRequest(http.MethodDelete, ts.URL+"/api/uploads/"+id, nil)
+	req.Header.Set("Origin", ts.URL)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("same-origin DELETE: %d", resp.StatusCode)
+	}
+}
+
+func TestClientIPNormalizesMappedIPv4(t *testing.T) {
+	srv, _ := newTestServer(t)
+	r := httptest.NewRequest(http.MethodPost, "/api/uploads", nil)
+	r.RemoteAddr = "[::ffff:192.0.2.5]:1234"
+	if got := srv.clientIP(r); got != "192.0.2.5" {
+		t.Fatalf("remote IP = %s", got)
+	}
+	srv.cfg.TrustProxy = true
+	r.Header.Set("X-Forwarded-For", "::ffff:192.0.2.5, 10.0.0.2")
+	if got := srv.clientIP(r); got != "192.0.2.5" {
+		t.Fatalf("forwarded IP = %s", got)
+	}
+	r.Header.Set("X-Forwarded-For", "malformed")
+	r.Header.Set("X-Real-IP", "192.0.2.6")
+	if got := srv.clientIP(r); got != "192.0.2.6" {
+		t.Fatalf("real IP = %s", got)
+	}
+}
+
+type deadlineRecorder struct {
+	*httptest.ResponseRecorder
+	readDeadline time.Time
+}
+
+func (w *deadlineRecorder) SetReadDeadline(deadline time.Time) error {
+	w.readDeadline = deadline
+	return nil
+}
+
+func TestPartUploadBoundsReadTime(t *testing.T) {
+	srv, _ := newTestServer(t)
+	w := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	before := time.Now()
+	srv.uploadPart(w, httptest.NewRequest(http.MethodPut, "/api/uploads/missing/parts/0", nil), "missing", "0")
+	if w.Code != 400 || w.readDeadline.Before(before.Add(4*time.Minute+50*time.Second)) || w.readDeadline.After(time.Now().Add(5*time.Minute)) {
+		t.Fatalf("status=%d deadline=%v", w.Code, w.readDeadline)
+	}
+}
+
+func TestCompleteRejectsCorruptPart(t *testing.T) {
+	srv, _ := newTestServer(t)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	_, out := postUpload(t, ts, "corrupt.txt")
+	id := out["uploadId"].(string)
+	req, _ := http.NewRequest("PUT", ts.URL+"/api/uploads/"+id+"/parts/1", strings.NewReader("0123456789"))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 204 {
+		t.Fatalf("part status %d", resp.StatusCode)
+	}
+	p, err := srv.st.GetPart(id, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p.Path, []byte("ABCDEFGHIJ"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	resp, err = http.Post(ts.URL+"/api/uploads/"+id+"/complete", "application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 409 {
+		t.Fatalf("corrupt part accepted: %d", resp.StatusCode)
+	}
+}
+
+func TestPartChecksumMismatch(t *testing.T) {
+	srv, _ := newTestServer(t)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	_, out := postUpload(t, ts, "check.txt")
+	id := out["uploadId"].(string)
+	req, _ := http.NewRequest("PUT", ts.URL+"/api/uploads/"+id+"/parts/1", strings.NewReader("0123456789"))
+	req.Header.Set("X-Checksum", "sha256:"+strings.Repeat("0", 64))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 400 {
+		t.Fatalf("checksum mismatch: %d", resp.StatusCode)
+	}
+	parts, err := srv.st.ListParts(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(parts) != 0 {
+		t.Fatal("bad part persisted")
+	}
+}
+
+func TestCreateUploadBodyLimit(t *testing.T) {
+	srv, _ := newTestServer(t)
+	req := httptest.NewRequest(http.MethodPost, "/api/uploads", strings.NewReader(`{"name":"`+strings.Repeat("a", 70<<10)+`","size":10,"expiryDays":7}`))
+	w := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(w, req)
+	if w.Code != 400 {
+		t.Fatalf("oversized create body status %d", w.Code)
+	}
+	list, err := srv.st.ListUploads()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 0 {
+		t.Fatal("oversized request created an upload")
+	}
+}
+
+func TestGzipUploadDownloadAndRanges(t *testing.T) {
+	srv, _ := newTestServer(t)
+	srv.cfg.CompressionMode = "auto"
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	data := bytes.Repeat([]byte("hello compression 0123456789\n"), 100)
+	create, _ := json.Marshal(map[string]any{"name": "text.txt", "size": len(data), "mime": "text/plain", "expiryDays": 7})
+	resp, err := http.Post(ts.URL+"/api/uploads", "application/json", bytes.NewReader(create))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var session struct {
+		UploadID, Compression string
+		ChunkSize             int
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&session); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if session.Compression != "gzip" {
+		t.Fatalf("offer %q", session.Compression)
+	}
+	for off, n := 0, 1; off < len(data); off, n = off+session.ChunkSize, n+1 {
+		end := off + session.ChunkSize
+		if end > len(data) {
+			end = len(data)
+		}
+		var encoded bytes.Buffer
+		gz := gzip.NewWriter(&encoded)
+		if _, err := gz.Write(data[off:end]); err != nil {
+			t.Fatal(err)
+		}
+		if err := gz.Close(); err != nil {
+			t.Fatal(err)
+		}
+		req, _ := http.NewRequest("PUT", fmt.Sprintf("%s/api/uploads/%s/parts/%d", ts.URL, session.UploadID, n), &encoded)
+		req.Header.Set("X-Part-Encoding", "gzip")
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Body.Close()
+		if r.StatusCode != 204 {
+			t.Fatalf("part %d: %d", n, r.StatusCode)
+		}
+	}
+	resp, err = http.Post(ts.URL+"/api/uploads/"+session.UploadID+"/complete", "application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("complete %d", resp.StatusCode)
+	}
+	u, err := srv.st.GetUpload(session.UploadID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.Checksum != fmt.Sprintf("%x", sha256.Sum256(data)) {
+		t.Fatal("full checksum mismatch")
+	}
+	for _, tc := range []struct {
+		name, rangeHdr, accept string
+		want                   []byte
+		code                   int
+		enc                    string
+	}{
+		{"gzip", "", "gzip", data, 200, "gzip"},
+		{"raw", "", "identity", data, 200, ""},
+		{"range", "bytes=200-1599", "gzip", data[200:1600], 206, ""},
+		{"suffix", "bytes=-1024", "gzip", data[len(data)-1024:], 206, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, _ := http.NewRequest("GET", ts.URL+"/api/downloads/"+session.UploadID, nil)
+			req.Header.Set("Accept-Encoding", tc.accept)
+			if tc.enc == "gzip" {
+				req.Header.Set("X-Transfer-Accept-Compressed", "gzip")
+			}
+			if tc.rangeHdr != "" {
+				req.Header.Set("Range", tc.rangeHdr)
+			}
+			r, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := io.ReadAll(r.Body)
+			r.Body.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r.StatusCode != tc.code || r.Header.Get("Content-Encoding") != tc.enc {
+				t.Fatalf("status %d encoding %q", r.StatusCode, r.Header.Get("Content-Encoding"))
+			}
+			if tc.enc == "gzip" {
+				if r.Header.Get("Accept-Ranges") != "" {
+					t.Fatal("gzip advertised ranges")
+				}
+				gz, err := gzip.NewReader(bytes.NewReader(got))
+				if err != nil {
+					t.Fatal(err)
+				}
+				got, err = io.ReadAll(gz)
+				gz.Close()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !bytes.Equal(got, tc.want) {
+				t.Fatalf("%s returned wrong bytes", tc.name)
+			}
+		})
+	}
+}
+
+func TestGzipValidationAndUniformity(t *testing.T) {
+	srv, _ := newTestServer(t)
+	srv.cfg.CompressionMode = "auto"
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	_, out := postUpload(t, ts, "uniform.txt")
+	id := out["uploadId"].(string)
+	put := func(n int, body []byte, encoding string) int {
+		t.Helper()
+		req, _ := http.NewRequest("PUT", fmt.Sprintf("%s/api/uploads/%s/parts/%d", ts.URL, id, n), bytes.NewReader(body))
+		if encoding != "" {
+			req.Header.Set("X-Part-Encoding", encoding)
+		}
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Body.Close()
+		return r.StatusCode
+	}
+	if got := put(1, []byte("not gzip"), "gzip"); got != 400 {
+		t.Fatalf("bad gzip: %d", got)
+	}
+	data := []byte("0123456789")
+	var encoded bytes.Buffer
+	gz := gzip.NewWriter(&encoded)
+	gz.Write(data)
+	gz.Close()
+	if got := put(1, encoded.Bytes(), "gzip"); got != 204 {
+		t.Fatalf("gzip part: %d", got)
+	}
+	if got := put(1, data, ""); got != 400 {
+		t.Fatalf("mixed raw part: %d", got)
+	}
+	if got := put(1, append(append([]byte{}, encoded.Bytes()...), []byte("trailing")...), "gzip"); got != 400 {
+		t.Fatalf("trailing bytes: %d", got)
+	}
+	if got := put(1, encoded.Bytes(), "gzip"); got != 204 {
+		t.Fatalf("idempotent gzip: %d", got)
+	}
+	var other bytes.Buffer
+	otherGzip := gzip.NewWriter(&other)
+	otherGzip.Write([]byte("ABCDEFGHIJ"))
+	otherGzip.Close()
+	if got := put(1, other.Bytes(), "gzip"); got != 409 {
+		t.Fatalf("different acknowledged part: %d", got)
+	}
+	status, err := http.Get(ts.URL + "/api/uploads/" + id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st map[string]any
+	json.NewDecoder(status.Body).Decode(&st)
+	status.Body.Close()
+	if st["partEncoding"] != "gzip" {
+		t.Fatalf("status part encoding %v", st["partEncoding"])
+	}
+}
+
+func TestAcceptsGzip(t *testing.T) {
+	for _, tc := range []struct {
+		header string
+		want   bool
+	}{
+		{"gzip", true}, {"br, gzip;q=0.5", true}, {"gzip;q=0", false},
+		{"xgzip", false}, {"gzip;q=bad", false}, {"br", false},
+	} {
+		if got := acceptsGzip(tc.header); got != tc.want {
+			t.Fatalf("%q: got %v", tc.header, got)
+		}
+	}
+}
+
+func TestGzipBrowserDefaultIsRaw(t *testing.T) {
+	srv, _ := newTestServer(t)
+	srv.cfg.CompressionMode = "auto"
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	_, out := postUpload(t, ts, "browser.txt")
+	id := out["uploadId"].(string)
+	var b bytes.Buffer
+	gz := gzip.NewWriter(&b)
+	gz.Write([]byte("0123456789"))
+	gz.Close()
+	req, _ := http.NewRequest("PUT", ts.URL+"/api/uploads/"+id+"/parts/1", &b)
+	req.Header.Set("X-Part-Encoding", "gzip")
+	r, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Body.Close()
+	if r.StatusCode != 204 {
+		t.Fatalf("part %d", r.StatusCode)
+	}
+	r, err = http.Post(ts.URL+"/api/uploads/"+id+"/complete", "application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Body.Close()
+	req, _ = http.NewRequest("GET", ts.URL+"/api/downloads/"+id, nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	r, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := io.ReadAll(r.Body)
+	r.Body.Close()
+	if r.Header.Get("Content-Encoding") != "" || r.Header.Get("Accept-Ranges") != "bytes" || string(got) != "0123456789" {
+		t.Fatalf("browser response: %q %q %q", r.Header.Get("Content-Encoding"), r.Header.Get("Accept-Ranges"), got)
+	}
+}
+
+func TestInvalidRangeDoesNotTakeDownloadSlot(t *testing.T) {
+	srv, _ := newTestServerCaps(t, 1, 1)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	_, out := postUpload(t, ts, "range-slot.txt")
+	id := out["uploadId"].(string)
+	req, _ := http.NewRequest("PUT", ts.URL+"/api/uploads/"+id+"/parts/1", strings.NewReader("0123456789"))
+	r, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Body.Close()
+	r, err = http.Post(ts.URL+"/api/uploads/"+id+"/complete", "application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Body.Close()
+	for i := 0; i < 5; i++ {
+		req, _ = http.NewRequest("GET", ts.URL+"/api/downloads/"+id, nil)
+		req.Header.Set("Range", "bytes=oops-1")
+		req.Header.Set("User-Agent", fmt.Sprintf("bad-%d", i))
+		r, err = http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Body.Close()
+		if r.StatusCode != 416 {
+			t.Fatalf("bad range %d: %d", i, r.StatusCode)
+		}
+	}
+	if c := srv.q.Counts(); c.DownloadActive != 0 || c.DownloadWaiting != 0 {
+		t.Fatalf("invalid requests occupied queue: %+v", c)
+	}
+	req, _ = http.NewRequest("GET", ts.URL+"/api/downloads/"+id, nil)
+	req.Header.Set("User-Agent", "real-client")
+	r, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(r.Body)
+	r.Body.Close()
+	if r.StatusCode != 200 || string(body) != "0123456789" {
+		t.Fatalf("real download status=%d body=%q", r.StatusCode, body)
 	}
 }
 
@@ -367,6 +930,50 @@ func TestFullDownloadReleasesSlot(t *testing.T) {
 	resp2.Body.Close()
 	if resp2.StatusCode != 200 || !bytes.Equal(body2, data) {
 		t.Fatalf("second download should be active immediately: status=%d body=%q", resp2.StatusCode, body2)
+	}
+}
+
+func TestFailedDownloadDoesNotReportDoneOnDashboard(t *testing.T) {
+	srv, _ := newTestServerCaps(t, 1, 1)
+	srv.tracker = status.New()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	code, out := postUpload(t, ts, "missing.bin")
+	if code != 201 {
+		t.Fatalf("create: %d", code)
+	}
+	uid := out["uploadId"].(string)
+	req, _ := http.NewRequest("PUT", ts.URL+"/api/uploads/"+uid+"/parts/1", bytes.NewReader([]byte("helloworld")))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	resp, err = http.Post(ts.URL+"/api/uploads/"+uid+"/complete", "application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	parts, err := srv.st.ListParts(uid)
+	if err != nil || len(parts) != 1 {
+		t.Fatalf("parts: %v %v", parts, err)
+	}
+	if err := os.Remove(parts[0].Path); err != nil {
+		t.Fatal(err)
+	}
+	resp, err = http.Get(ts.URL + "/api/downloads/" + uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	snap := srv.tracker.Snapshot()
+	for _, line := range snap.LogLines {
+		if line == "download done" {
+			t.Fatalf("reported successful download after missing part: %+v", snap)
+		}
+	}
+	if snap.DownloadProgress != -1 {
+		t.Fatalf("failed download left progress active: %+v", snap)
 	}
 }
 

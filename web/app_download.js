@@ -125,7 +125,7 @@ async function load() {
       <button class="btn" id="dlBtn">[ DOWNLOAD ]</button>
     </div>
     <div class="panel" id="dlProgress" style="display:none">
-      <div class="bar"><span id="dlBar" style="width:0%"></span></div>
+      <div class="bar" id="dlProgressBar" role="progressbar" aria-label="Download progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span id="dlBar" style="width:0%"></span></div>
       <div class="muted" id="dlMeta" style="margin-top:6px">-</div>
     </div>`;
   startCountdown($("expLeft"), info.expiresAt);
@@ -252,47 +252,59 @@ async function downloadFile(info) {
   // progress. Other browsers fall back to their native downloader below.
   try {
     if (window.showSaveFilePicker) {
-      const handle = await window.showSaveFilePicker({ suggestedName: info.name });
-      const writable = await handle.createWritable();
-      let res = await fetch(url);
-      if (res.status === 202) {
-        const q = await res.json().catch(()=>({}));
-        if (q.ticketId) {
-          await waitForDownload(q.ticketId);
-          res = await fetch(url);
+      let writable = null;
+      try {
+        const handle = await window.showSaveFilePicker({ suggestedName: info.name });
+        writable = await handle.createWritable();
+        let res = await fetch(url);
+        if (res.status === 202) {
+          const q = await res.json().catch(()=>({}));
+          if (q.ticketId) {
+            await waitForDownload(q.ticketId);
+            res = await fetch(url);
+          }
         }
+        if (!res.ok || !res.body) throw new Error("download failed");
+        $("dlProgress").style.display = "block";
+        const reader = res.body.getReader();
+        let received = 0;
+        const start = Date.now();
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          await writable.write(value);
+          received += value.length;
+          const pct = Math.min(100, Math.round(received / info.size * 100));
+          $("dlBar").style.width = pct + "%";
+          $("dlProgressBar").setAttribute("aria-valuenow", String(pct));
+          const speed = received / Math.max(0.001, (Date.now() - start) / 1000);
+          $("dlMeta").textContent = `${formatBytes(received)}/${formatBytes(info.size)} · ${formatBytes(speed)}/s`;
+        }
+        if (received !== info.size) throw new Error("incomplete download");
+        await writable.close();
+        writable = null;
+        toast("SAVED");
+        $("dlProgress").style.display = "none";
+        btn.disabled = false;
+        activeQueueTicket = null;
+        setDownloadState("done");
+        return;
+      } catch (e) {
+        if (writable) await writable.abort().catch(()=>{});
+        $("dlProgress").style.display = "none";
+        activeQueueTicket = null;
+        setDownloadState("idle");
+        btn.disabled = false;
+        toast(e && e.name === "AbortError" ? "DOWNLOAD CANCELLED" : "DOWNLOAD FAILED - TRY AGAIN");
+        return;
       }
-      if (!res.ok) throw new Error("download failed");
-      $("dlProgress").style.display = "block";
-      const reader = res.body.getReader();
-      let received = 0;
-      const start = Date.now();
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        await writable.write(value);
-        received += value.length;
-        const pct = Math.min(100, Math.round(received / info.size * 100));
-        $("dlBar").style.width = pct + "%";
-        const speed = received / Math.max(0.001, (Date.now() - start) / 1000);
-        $("dlMeta").textContent = `${formatBytes(received)}/${formatBytes(info.size)} · ${formatBytes(speed)}/s`;
-      }
-      await writable.close();
-      toast("SAVED");
-      $("dlProgress").style.display = "none";
-      btn.disabled = false;
-      activeQueueTicket = null;
-      setDownloadState("done");
-      return;
     }
   } catch (e) {
-    if (e && e.name === "AbortError") {
-      activeQueueTicket = null;
-      setDownloadState("idle");
-      btn.disabled = false;
-      return;
-    }
-    // Fall through to the native browser download.
+    activeQueueTicket = null;
+    setDownloadState("idle");
+    btn.disabled = false;
+    toast("DOWNLOAD FAILED - TRY AGAIN");
+    return;
   }
 
   const a = document.createElement("a");

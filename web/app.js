@@ -203,17 +203,22 @@ async function startUploadInner() {
   $("cancelBtn").style.display = "inline-block";
   const f = selectedFile;
   if (window.AudioEngine) AudioEngine.sfx("start");
-  let uploadId = null, chunkSize = 4*1024*1024, totalParts = null, queue = null;
+  let uploadId = null, chunkSize = 4*1024*1024, totalParts = null, queue = null, compression = null;
 
-  const raw = localStorage.getItem("pendingUpload");
+  let raw = null;
+  try { raw = localStorage.getItem("pendingUpload"); } catch (e) {}
   if (raw) {
     try {
       const p = JSON.parse(raw);
-      if (p.name === f.name && p.size === f.size) {
+      if (p.name === f.name && p.size === f.size && p.lastModified === f.lastModified && p.type === f.type) {
         const sr = await fetch(`/api/uploads/${p.uploadId}`);
         if (sr.ok) {
           const s = await sr.json();
-          if (s.status === "uploading") { uploadId = p.uploadId; totalParts = s.totalParts; queue = s.queue || null; }
+          if (s.status === "uploading") {
+            uploadId = p.uploadId; totalParts = s.totalParts; queue = s.queue || null;
+            compression = s.compression || null;
+            chunkSize = s.chunkSize || chunkSize;
+          }
         }
       }
     } catch (e) {}
@@ -229,13 +234,14 @@ async function startUploadInner() {
     }
     const info = await res.json();
     uploadId = info.uploadId; chunkSize = info.chunkSize; totalParts = info.totalParts; queue = info.queue || null;
+    compression = info.compression || null;
   } else {
     const sr = await fetch(`/api/uploads/${uploadId}`);
-    if (sr.ok) { const s = await sr.json(); totalParts = s.totalParts; queue = s.queue || queue; }
+    if (sr.ok) { const s = await sr.json(); totalParts = s.totalParts; queue = s.queue || queue; compression = s.compression || compression; chunkSize = s.chunkSize || chunkSize; }
   }
-  currentUpload = { uploadId, chunkSize, totalParts, file: f };
+  currentUpload = { uploadId, chunkSize, totalParts, file: f, compression };
   currentQueueTicket = queue && queue.ticketId ? queue.ticketId : null;
-  localStorage.setItem("pendingUpload", JSON.stringify({uploadId, name: f.name, size: f.size}));
+  try { localStorage.setItem("pendingUpload", JSON.stringify({uploadId, name: f.name, size: f.size, lastModified: f.lastModified, type: f.type})); } catch (e) {}
   if (queue && queue.state !== "active") {
     $("cancelBtn").style.display = "none";
     await waitForUpload(queue.ticketId);
@@ -245,14 +251,75 @@ async function startUploadInner() {
   await uploadAll();
 }
 
+// Compression negotiation (see OPTIMIZATION_AND_BUGS.md §A).
+// The server fixes one encoding per upload from the first part it receives and
+// parts upload concurrently, so the choice is made exactly once, before any
+// worker starts. Gzip is only used when the create/status response offers it,
+// the browser supports CompressionStream, and a 64 KiB probe actually shrinks.
+const GZIP_PROBE_BYTES = 64 * 1024;
+const GZIP_MIN_RATIO = 0.9;
+const PART_BODY_SLACK = 64 * 1024; // server caps compressed bodies at chunk + 64 KiB
+
+function gzipSupported() {
+  return typeof CompressionStream === "function" && typeof Response === "function";
+}
+
+async function gzipBytes(input) {
+  // Independent gzip member per 4 MiB part. Response(...).arrayBuffer() drains
+  // the compressed stream without any Node/browser-specific reader API.
+  const stream = new Blob([input]).stream().pipeThrough(new CompressionStream("gzip"));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
+async function shouldUseGzip(file) {
+  if (!gzipSupported() || file.size === 0) return false;
+  const probeLen = Math.min(file.size, GZIP_PROBE_BYTES);
+  try {
+    const head = new Uint8Array(await file.slice(0, probeLen).arrayBuffer());
+    const gz = await gzipBytes(head);
+    return gz.length < probeLen * GZIP_MIN_RATIO;
+  } catch (e) {
+    return false;
+  }
+}
+
+async function gzipPart(rawBuf) {
+  const gz = await gzipBytes(rawBuf);
+  // Incompressible data can make gzip slightly larger than the source, but it
+  // must stay inside the server's chunk + 64 KiB body cap.
+  if (gz.byteLength > rawBuf.byteLength + PART_BODY_SLACK) {
+    throw new Error("gzip body exceeds server limit");
+  }
+  return gz;
+}
+
 async function uploadAll() {
   const u = currentUpload; const f = u.file;
   // get received parts
   let statusRes = await fetch(`/api/uploads/${u.uploadId}`);
-  let received = [];
-  if (statusRes.ok) { const s = await statusRes.json(); received = s.receivedParts || []; }
+  let status = {};
+  if (statusRes.ok) status = await statusRes.json().catch(()=>({}));
+  const received = status.receivedParts || [];
+  if (!statusRes.ok) throw new Error("cannot fetch upload status");
   const receivedSet = new Set(received);
   const total = u.totalParts;
+
+  // Decide encoding once, before spawning workers. Mixed per-part encodings
+  // would be rejected because the server locks the upload to the first part.
+  let encoding = "raw";
+  if (received.length > 0) {
+    // Resume: match what the server already stored. Legacy status responses
+    // have no partEncoding field, so assume raw.
+    encoding = status.partEncoding === "gzip" ? "gzip" : "raw";
+    if (encoding === "gzip" && !gzipSupported()) {
+      toast("RESUME REQUIRES A GZIP-CAPABLE BROWSER");
+      throw new Error("gzip resume unsupported");
+    }
+  } else {
+    const offered = status.compression || u.compression;
+    if (offered === "gzip" && await shouldUseGzip(f)) encoding = "gzip";
+  }
+
   // build part list
   const parts = [];
   for (let n = 1; n <= total; n++) {
@@ -261,10 +328,10 @@ async function uploadAll() {
     const end = Math.min(start + u.chunkSize, f.size);
     parts.push({n, start, end});
   }
-  // upload with concurrency 3
+  // upload with concurrency 3 (bounds in-flight raw + compressed buffers)
   const concurrency = 3;
   let idx = 0;
-  let uploadedBytes = received.length * u.chunkSize;
+  let uploadedBytes = Math.min(f.size, received.reduce((sum, n) => sum + Math.max(0, Math.min(u.chunkSize, f.size - (n-1)*u.chunkSize)), 0));
   // approximate already
   let doneCount = received.length;
   const startTime = Date.now();
@@ -272,15 +339,25 @@ async function uploadAll() {
     while (idx < parts.length && !cancelled) {
       const p = parts[idx++];
       const blob = f.slice(p.start, p.end);
-      const buf = await blob.arrayBuffer();
+      let rawBuf;
+      try { rawBuf = await blob.arrayBuffer(); }
+      catch (e) { cancelled = true; throw e; }
       // No client-side SHA-256: crypto.subtle is unavailable on plain LAN HTTP
       // (non-secure context). The server hashes every part itself.
+      let body = rawBuf;
+      const headers = {"Content-Type":"application/octet-stream"};
+      try {
+        if (encoding === "gzip") {
+          body = await gzipPart(rawBuf);
+          // Explicit marker instead of Content-Encoding, which proxies rewrite.
+          headers["X-Part-Encoding"] = "gzip";
+        }
+      } catch (e) { cancelled = true; throw e; }
       let ok = false;
       for (let attempt = 0; attempt < 5 && !ok && !cancelled; attempt++) {
         try {
           const r = await fetch(`/api/uploads/${u.uploadId}/parts/${p.n}`, {
-            method: "PUT", headers: {"Content-Type":"application/octet-stream"},
-            body: buf
+            method: "PUT", headers, body
           });
           if (r.status === 202) {
             const info = await r.json().catch(()=>({}));
@@ -314,7 +391,7 @@ async function uploadAll() {
   const cinfo = await cres.json();
   currentQueueTicket = null;
   hideQueuePanel();
-  localStorage.removeItem("pendingUpload");
+  try { localStorage.removeItem("pendingUpload"); } catch (e) {}
   showShare(cinfo.downloadUrl, cinfo.expiresAt);
 }
 
