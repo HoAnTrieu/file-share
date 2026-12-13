@@ -1,14 +1,20 @@
 # TRANSFER.EXE
 
-One file. One link. No account. A Matrix-pixel file transfer server with resumable uploads, a two-lane queue, and a tiny scratch Docker image.
+<p align="center"><strong>One file. One link. No account.</strong></p>
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-39ff14?style=flat-square)](LICENSE)
-[![Go 1.24](https://img.shields.io/badge/go-1.24-00ADD8?style=flat-square&logo=go&logoColor=white)](go.mod)
-[![Docker Compose](https://img.shields.io/badge/docker-compose-2496ED?style=flat-square&logo=docker&logoColor=white)](docker-compose.yml)
+A Matrix-pixel file transfer server with resumable uploads, a two-lane queue, and a lightweight Docker image.
 
 <p align="center">
-  <img src="docs/screenshots/web-home-desktop.webp" width="68%" alt="TRANSFER.EXE web upload page" />
-  <img src="docs/screenshots/exe-dashboard.webp" width="25%" alt="TRANSFER.EXE Windows dashboard" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-39ff14?style=flat-square" alt="MIT license" /></a>
+  <a href="go.mod"><img src="https://img.shields.io/badge/go-1.24-00ADD8?style=flat-square&amp;logo=go&amp;logoColor=white" alt="Go 1.24" /></a>
+  <a href="docker-compose.yml"><img src="https://img.shields.io/badge/docker-compose-2496ED?style=flat-square&amp;logo=docker&amp;logoColor=white" alt="Docker Compose" /></a>
+  <a href="https://github.com/HoAnTrieu/file-share/releases/tag/v2.0.0-rc.1"><img src="https://img.shields.io/badge/release-v2.0.0--rc.1-39ff14?style=flat-square" alt="v2.0.0-rc.1 prerelease" /></a>
+</p>
+
+[Get started](#quick-start) · [See the interface](#screenshots) · [Configure](#configuration) · [Deploy to CasaOS](DEPLOY.md)
+
+<p align="center">
+<img src="docs/screenshots/web-home-desktop.webp" width="700" alt="TRANSFER.EXE web upload page in the green Matrix theme" />
 </p>
 
 ## Features
@@ -20,9 +26,15 @@ One file. One link. No account. A Matrix-pixel file transfer server with resumab
 - **Matrix pixel theme** — near-black UI, accent presets, custom color, music.
 - **Automatic cleanup** — startup and every 30 minutes; expired, stale and orphan files.
 - **Low RAM** — streams to disk; never buffers a whole transfer.
-- **Docker or Windows** — scratch image, plus a 360×400 Windows dashboard with install scripts.
+- **Docker or Windows** — scratch image with an optional read-only CLI dashboard, plus a 360×400 Windows dashboard with install scripts.
+
+### A real transfer, not a speed promise
+
+In a screenshot of an in-progress 6.9 GB transfer, the interface showed **35.8 MB/s** at **2.3 GB transferred**. That's one momentary reading, not a completed or independently verified benchmark: throughput depends on the network path, storage, client, server, and tunnel. See [How it works](#how-it-works) for the streaming and resume behavior.
 
 ## Screenshots
+
+A look at the upload, queue, download, and mobile experiences. These are UI previews, not performance benchmarks.
 
 | Uploading | Link ready |
 |:--:|:--:|
@@ -46,7 +58,7 @@ One file. One link. No account. A Matrix-pixel file transfer server with resumab
 
 ## Quick start
 
-### Docker
+### Docker (build from source)
 
 ```bash
 git clone https://github.com/HoAnTrieu/file-share.git
@@ -56,11 +68,11 @@ docker compose up -d --build
 
 Open **http://localhost:8080**. Data lives in the `transfer_data` volume.
 Copy `.env.example` to `.env` to change `PORT`, `PUBLIC_URL`, or lane capacity.
-For the published Linux/amd64 release-candidate image, see `docker-compose.casaos.yml`. Other architectures can build from source until a multi-arch image is published.
+For the published **Linux/amd64** prerelease image and CasaOS instructions, see [`docker-compose.casaos.yml`](docker-compose.casaos.yml) and [`DEPLOY.md`](DEPLOY.md). Other architectures can build from source until a multi-arch image is published.
 
 ### Windows
 
-Download `TRANSFER-EXE-<version>-win64.zip` from Releases. The v2.0.0-rc.1 archive is a prerelease; back up your data before upgrading, especially if you have tested `COMPRESS=auto`.
+Download `TRANSFER-EXE-<version>-win64.zip` from [Releases](https://github.com/HoAnTrieu/file-share/releases). The v2.0.0-rc.1 archive is a prerelease; back up your data before upgrading, especially if you have tested `COMPRESS=auto`.
 
 - `install.bat` — administrator install to `%ProgramFiles%\TransferExe`, data in `%ProgramData%\TransferExe\data`, firewall rule, shortcuts.
 - `start.bat` — portable mode; data stays in `.\data` next to the exe.
@@ -96,13 +108,14 @@ default. `docker logs transfer` remains the place for full server logs.
 | `MAX_UPLOADS` | `1` | Upload lane capacity, 1–4. |
 | `MAX_DOWNLOADS` | `1` | Download lane capacity, 1–4. |
 | `COMPRESS` | `off` | `auto` offers optional gzip for compressible uploads in supporting browsers; stored gzip parts save disk and transfer bytes. Raw clients still work. |
-| `ADMIN_TOKEN` | empty | Optional bearer token for `/api/admin/uploads`. |
+| `ADMIN_TOKEN` | empty | Bearer token for admin listing and upload deletion. Set a strong secret before public exposure; an empty value leaves these operations unprotected. |
 | `TRUST_PROXY` | `0` | Set `1` behind a reverse proxy to trust `X-Forwarded-For` / `X-Real-IP`. |
 | `DATA_DIR` | `/data` | Container data directory. |
 | `LISTEN` / `--listen` | `0.0.0.0:18080` | Source server listen address. |
 | `--port` | `18080` source / `8080` exe | Listen port shortcut. |
 
-Back up the database and blobs before enabling compression: uploads stored with gzip require this server version and cannot be served by the v1.0.0 binary after a rollback. The default is deliberately `off`. For CasaOS and Docker Hub publishing, see [DEPLOY.md](DEPLOY.md).
+> [!IMPORTANT]
+> Back up the database **and** blobs before enabling `COMPRESS=auto`. Gzip-stored uploads remain readable if you switch back to `off` on this version, but the v1.0.0 binary cannot serve them correctly after a rollback. The default is deliberately `off`. See [DEPLOY.md](DEPLOY.md) for CasaOS setup, backups, and public access.
 
 ## LAN, firewall and proxies
 
@@ -120,7 +133,7 @@ proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
 proxy_set_header X-Real-IP $remote_addr;
 ```
 
-Set `TRUST_PROXY=1` so per-IP rate limiting sees the client, not the proxy. The Cloudflare free plan caps request bodies at **100 MB**; 4 MB chunks stay well below it. Keep the 3600 s timeouts for multi-GB downloads. `cloudflared tunnel --url http://localhost:8080` works for a quick tunnel.
+Only set `TRUST_PROXY=1` when direct access to the origin is blocked and the trusted proxy supplies forwarding headers; otherwise clients can spoof their IP. Set `PUBLIC_URL` to your public HTTPS hostname, not `127.0.0.1`. Check your proxy or tunnel provider's current body-size and transfer policies before relying on multi-GB transfers. See [DEPLOY.md](DEPLOY.md) for a reverse-proxy example.
 
 ## How it works
 
@@ -152,8 +165,6 @@ main_windows.go  Windows dashboard
 Dockerfile       multi-stage scratch image
 docker-compose.yml
 ```
-
-`understand/` contains internal notes and is not committed.
 
 ## Credits and licenses
 
