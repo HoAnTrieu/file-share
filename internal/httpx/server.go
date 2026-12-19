@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
@@ -39,6 +40,7 @@ type Server struct {
 	rl        *rateLimiter
 	q         *queue.Manager
 	partLocks [256]sync.Mutex // bounded striped locks for writes and completion
+	resumes   resumeCache
 }
 
 func (s *Server) partLock(id string) *sync.Mutex {
@@ -942,7 +944,9 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	if u.DownloadLimit > 0 && u.DownloadCount >= u.DownloadLimit {
+	token := r.Header.Get("X-Download-Resume")
+	resume := token != "" && token != "new" && !queueOnly
+	if !resume && u.DownloadLimit > 0 && u.DownloadCount >= u.DownloadLimit {
 		jsonErr(w, "rate_limited", "download limit reached", 429)
 		return
 	}
@@ -984,6 +988,10 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 			jsonErr(w, "server_error", "part size mismatch", 500)
 			return
 		}
+	}
+	if resume && (!ranged || start <= 0 || end != u.Size-1 || etag == "" || r.Header.Get("If-Range") != etag) {
+		jsonErr(w, "invalid_resume", "resume expired or invalid", 412)
+		return
 	}
 	ticket := ""
 	if !queueOnly {
@@ -1079,7 +1087,14 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	// Avoid a full stat pass over thousands of parts for every GET: the
 	// completed upload already verified every part. Streaming failures leave
 	// an incomplete response body, not a successful download.
-	if err := s.st.IncrementDownload(id); err != nil {
+	remainingRetries := 5
+	if resume {
+		remainingRetries = s.resumes.consume(token, id, etag, start)
+		if remainingRetries < 0 {
+			jsonErr(w, "invalid_resume", "resume invalid, expired or already used", 412)
+			return
+		}
+	} else if err := s.st.IncrementDownload(id); err != nil {
 		if errors.Is(err, storage.ErrDownloadLimit) {
 			jsonErr(w, "rate_limited", "download limit reached", 429)
 		} else {
@@ -1133,6 +1148,11 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	}
 	if etag != "" {
 		w.Header().Set("ETag", etag)
+		if remainingRetries > 0 && (resume || token == "new" && !ranged) {
+			next := rand.Text()
+			w.Header().Set("X-Download-Resume", next)
+			defer s.resumes.save(next, id, etag, start, remainingRetries)
+		}
 	}
 	w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
 	if status == 206 {

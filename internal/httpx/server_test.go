@@ -1222,6 +1222,38 @@ func TestFullDownloadReleasesSlot(t *testing.T) {
 	if resp2.StatusCode != 200 || !bytes.Equal(body2, data) {
 		t.Fatalf("second download should be active immediately: status=%d body=%q", resp2.StatusCode, body2)
 	}
+	srv.st.Exec("UPDATE uploads SET download_limit=3 WHERE id=?", uid)
+	get := func(token, offset string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("GET", "/api/downloads/"+uid, nil)
+		req.Header.Set("X-Download-Resume", token)
+		if offset != "" {
+			req.Header.Set("X-Transfer-Retry", "1")
+			req.Header.Set("Range", "bytes="+offset+"-")
+			req.Header.Set("If-Range", resp1.Header.Get("ETag"))
+		}
+		w := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(w, req)
+		return w
+	}
+	original := get("new", "")
+	token := original.Header().Get("X-Download-Resume")
+	if original.Code != 200 || token == "" {
+		t.Fatal("no resume token")
+	}
+	if get("forged", "4").Code == 206 || get(token, "0").Code == 206 {
+		t.Fatal("invalid resume bypassed quota")
+	}
+	resumed := get(token, "5")
+	if resumed.Code != 206 || resumed.Body.String() != "world" {
+		t.Fatalf("valid continuation: %d", resumed.Code)
+	}
+	if get(token, "6").Code == 206 || get("new", "").Code != 429 {
+		t.Fatal("replay bypassed quota")
+	}
+	u, err := srv.st.GetUpload(uid)
+	if err != nil || u.DownloadCount != 3 {
+		t.Fatal("incorrect quota accounting")
+	}
 }
 
 func TestFailedDownloadDoesNotReportDoneOnDashboard(t *testing.T) {

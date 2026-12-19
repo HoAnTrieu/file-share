@@ -251,12 +251,12 @@ function partVerifier(info) {
 }
 
 async function streamDownload(url, info, writable) {
-  let received = 0, retries = 0, waits = 0;
+  let received = 0, retries = 0, waits = 0, token = "new";
   const start = Date.now();
   const verify = partVerifier(info);
   $("dlProgress").style.display = "block";
   while (received < info.size) {
-    const headers = {};
+    const headers = {"X-Download-Resume":received ? token : "new"};
     if (received) {
       if (!info.etag) throw new Error("CANNOT VERIFY RESUME");
       headers.Range = `bytes=${received}-`;
@@ -278,7 +278,7 @@ async function streamDownload(url, info, writable) {
         await waitForDownload(q.ticketId);
         continue;
       }
-      if (res && res.status < 500 && res.status !== 409) {
+      if (res && ![409,502,503,504,520,521,522,523,524].includes(res.status)) {
         const expected = `bytes ${received}-${info.size-1}/${info.size}`;
         if (res.status !== (received ? 206 : 200) || !res.body ||
             (received && res.headers.get("Content-Range") !== expected) ||
@@ -287,6 +287,8 @@ async function streamDownload(url, info, writable) {
              Number(res.headers.get("Content-Length")) !== info.size-received)) {
           throw new Error(`INVALID DOWNLOAD RESPONSE (${res.status})`);
         }
+        waits = 0;
+        token = res.headers.get("X-Download-Resume") || "";
         const reader = res.body.getReader();
         while (true) {
           const chunk = await network(() => reader.read());
@@ -308,7 +310,7 @@ async function streamDownload(url, info, writable) {
         }
       }
     } finally { controller.abort(); }
-    if (retries >= 5) throw new Error("CONNECTION LOST");
+    if (retries >= 5) throw new Error("RETRY LIMIT REACHED");
     $("dlMeta").textContent = `RECONNECTING ${retries+1}/5 · ${formatBytes(received)} saved temporarily`;
     await new Promise(resolve => setTimeout(resolve, 500 * 2 ** retries++));
   }
@@ -323,7 +325,9 @@ async function downloadFile(info) {
   let handle;
   try {
     // Open the picker while the click still grants transient user activation.
-    if (window.showSaveFilePicker) handle = await window.showSaveFilePicker({suggestedName:info.name});
+    if (window.showSaveFilePicker && window.crypto?.subtle) {
+      handle = await window.showSaveFilePicker({suggestedName:info.name});
+    }
     const queued = await acquireDownload();
     if (!queued) {
       activeQueueTicket = null;

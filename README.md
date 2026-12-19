@@ -114,7 +114,11 @@ On HTTPS or localhost, browsers with a save picker can retry up to five times
 while the tab stays open. Select the destination before entering the queue.
 The page resumes from the last successful write, validates the file ETag
 and byte range, and checks available part hashes before committing the file.
-Other browsers use their native downloader. Reloading closes the page session.
+Browsers without the picker or Web Crypto (including plain HTTP on LAN)
+use their native downloader. Reloading closes the page session.
+Progressing browser retries use single-use continuation tokens, so they
+share the original download count. Tokens expire after 15 minutes, server
+restart, or eviction from the 1,024-entry cache. A fresh full GET counts again.
 
 Direct GETs remain supported. API clients that reserve a slot with
 `POST /api/downloads/{id}/queue` or receive `202` should poll

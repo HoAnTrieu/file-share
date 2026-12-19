@@ -44,6 +44,7 @@ async function recovery(browser) {
   assert.equal((await fetch(url+"/complete",{method:"POST"})).status,200);
   for (const mode of process.env.CUT_PROXY ? ["proxy"] : ["boundary","middle","queued","200","416","wrongRange","corrupt","changed","disk"]) {
     const page = await browser.newPage();
+    const before = await (await fetch(base+"/api/downloads/"+uploadId+"/info")).json();
     if (mode==="proxy") await page.setExtraHTTPHeaders({"X-Local-Test":"cut"});
     const cut = chunkSize+(mode==="boundary"?0:12345);
     await page.addInitScript(({cut,mode})=>{
@@ -104,6 +105,8 @@ async function recovery(browser) {
     if(["middle","boundary","queued","proxy"].includes(mode)) assert.equal(result.hash,hash(data),mode);
     else assert.equal(result.size,0,mode);
     console.log(mode,"OK",result.size);
+    const after = await (await fetch(base+"/api/downloads/"+uploadId+"/info")).json();
+    assert.equal(after.downloads,before.downloads+1,"one logical download per click");
     await page.close();
   }
 }
