@@ -64,6 +64,7 @@ function selectFile(f) {
   selectedFile = f;
   $("filePanel").style.display = "block";
   $("fileName").textContent = f.name;
+  $("fileName").title = f.name;
   $("fileMeta").textContent = `${formatBytes(f.size)} · ready`;
   $("fileBar").style.width = "0%";
   $("filePct").textContent = "0%";

@@ -404,8 +404,8 @@ func (s *Server) uploadStatus(w http.ResponseWriter, r *http.Request, id string)
 		s.syncQueue()
 	}
 	resp["compression"] = s.compressionOffer(u.MIME)
-	if stored, err := s.st.ListParts(id); err == nil && len(stored) > 0 {
-		resp["partEncoding"] = stored[0].Encoding
+	if encoding, err := s.st.PartEncoding(id); err == nil && encoding != "" {
+		resp["partEncoding"] = encoding
 	}
 	writeJSON(w, 200, resp)
 }
@@ -423,42 +423,52 @@ func (s *Server) compressionOffer(mime string) string {
 	return "gzip"
 }
 
-func (s *Server) uploadPart(w http.ResponseWriter, r *http.Request, id string, partStr string) {
-	// Set the absolute deadline before contending for the part lock, so
-	// waiting behind a stalled transfer cannot extend this request forever.
-	if err := http.NewResponseController(w).SetReadDeadline(time.Now().Add(5 * time.Minute)); err != nil && !errors.Is(err, http.ErrNotSupported) {
-		jsonErr(w, "server_error", "could not set upload deadline", 500)
-		return
-	}
-	mu := s.partLock(id)
-	mu.Lock()
-	defer mu.Unlock()
-	if err := r.Context().Err(); err != nil {
-		return
-	}
-	partNo, err := strconv.Atoi(partStr)
-	if err != nil || partNo < 1 {
-		jsonErr(w, "bad_request", "invalid part number", 400)
-		return
-	}
+func (s *Server) requireUploading(w http.ResponseWriter, id string) *storage.Upload {
 	u, err := s.st.GetUpload(id)
 	if err != nil {
 		jsonErr(w, "not_found", "upload not found", 404)
-		return
+		return nil
 	}
 	if s.st.IsExpired(u) {
 		s.st.DeleteUpload(id)
 		s.q.CancelTransfer(id)
 		s.syncQueue()
 		jsonErr(w, "expired", "upload expired", 410)
-		return
+		return nil
 	}
 	if u.Status != "uploading" {
 		jsonErr(w, "bad_request", "upload not in uploading state", 409)
+		return nil
+	}
+	return u
+}
+
+func (s *Server) validPartEncoding(w http.ResponseWriter, u *storage.Upload, encoding string) bool {
+	stored, err := s.st.PartEncoding(u.ID)
+	switch {
+	case err != nil:
+		jsonErr(w, "server_error", "could not check part encoding", 500)
+	case stored != "" && stored != encoding:
+		jsonErr(w, "bad_request", "part encoding must match the rest of the upload", 400)
+	case stored == "" && encoding == "gzip" && s.compressionOffer(u.MIME) != "gzip":
+		jsonErr(w, "bad_request", "gzip not enabled for this upload", 400)
+	default:
+		return true
+	}
+	return false
+}
+
+func (s *Server) admitPart(w http.ResponseWriter, id string, partNo int, encoding string) (expected int64, ticket string, release func()) {
+	// Completion must not release the ticket between checking the upload
+	// state and acquiring its slot.
+	mu := s.partLock(id)
+	mu.Lock()
+	defer mu.Unlock()
+	u := s.requireUploading(w, id)
+	if u == nil {
 		return
 	}
-	total := s.st.TotalParts(u.Size, s.cfg.ChunkSize)
-	if partNo > total {
+	if partNo > s.st.TotalParts(u.Size, s.cfg.ChunkSize) {
 		jsonErr(w, "bad_request", "part number out of range", 400)
 		return
 	}
@@ -476,21 +486,36 @@ func (s *Server) uploadPart(w http.ResponseWriter, r *http.Request, id string, p
 		writeJSON(w, 202, map[string]any{"queue": qs})
 		return
 	}
-	s.q.TouchUpload(id)
+	if !s.validPartEncoding(w, u, encoding) {
+		return
+	}
+	release = s.q.BeginPart(qs.TicketID)
+	if release == nil {
+		w.Header().Set("Retry-After", "1")
+		jsonErr(w, "busy", "too many concurrent parts", 429)
+		return
+	}
 	s.syncQueue()
 	// Mark activity before reading the body so a long part upload cannot be
 	// mistaken for a stale session by the janitor.
 	s.st.TouchUpload(id)
-	// expected size for this part
-	expected := int64(s.cfg.ChunkSize)
-	if partNo == total {
-		expected = u.Size - int64(total-1)*int64(s.cfg.ChunkSize)
-		if expected <= 0 {
-			expected = u.Size % int64(s.cfg.ChunkSize)
-			if expected == 0 {
-				expected = int64(s.cfg.ChunkSize)
-			}
-		}
+	chunk := int64(s.cfg.ChunkSize)
+	return min64(chunk, u.Size-int64(partNo-1)*chunk), qs.TicketID, release
+}
+
+func (s *Server) uploadPart(w http.ResponseWriter, r *http.Request, id string, partStr string) {
+	// Bound the time spent receiving a part, including a stalled client.
+	if err := http.NewResponseController(w).SetReadDeadline(time.Now().Add(5 * time.Minute)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		jsonErr(w, "server_error", "could not set upload deadline", 500)
+		return
+	}
+	if err := r.Context().Err(); err != nil {
+		return
+	}
+	partNo, err := strconv.Atoi(partStr)
+	if err != nil || partNo < 1 {
+		jsonErr(w, "bad_request", "invalid part number", 400)
+		return
 	}
 	encoding := r.Header.Get("X-Part-Encoding")
 	if encoding == "" || encoding == "none" {
@@ -500,16 +525,11 @@ func (s *Server) uploadPart(w http.ResponseWriter, r *http.Request, id string, p
 		jsonErr(w, "bad_request", "unsupported part encoding", 400)
 		return
 	}
-	if stored, err := s.st.ListParts(id); err != nil {
-		jsonErr(w, "server_error", "could not check part encoding", 500)
-		return
-	} else if len(stored) > 0 && stored[0].Encoding != encoding {
-		jsonErr(w, "bad_request", "part encoding must match the rest of the upload", 400)
-		return
-	} else if len(stored) == 0 && encoding == "gzip" && s.compressionOffer(u.MIME) != "gzip" {
-		jsonErr(w, "bad_request", "gzip not enabled for this upload", 400)
+	expected, ticket, release := s.admitPart(w, id, partNo, encoding)
+	if release == nil {
 		return
 	}
+	defer release()
 	// Allow deflate overhead on incompressible blocks while bounding the wire body.
 	r.Body = http.MaxBytesReader(w, r.Body, int64(s.cfg.ChunkSize)+64*1024)
 	if err := s.st.EnsureFreeSpace(expected); err != nil {
@@ -524,6 +544,7 @@ func (s *Server) uploadPart(w http.ResponseWriter, r *http.Request, id string, p
 		return
 	}
 	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
 	h := newHasher()
 	buf := make([]byte, 64*1024)
 	var written int64
@@ -540,7 +561,9 @@ func (s *Server) uploadPart(w http.ResponseWriter, r *http.Request, id string, p
 			case <-stopLease:
 				return
 			case <-ticker.C:
-				s.q.TouchUpload(id)
+				if !s.q.TouchUpload(ticket) {
+					return
+				}
 				s.st.TouchUpload(id)
 			}
 		}
@@ -554,14 +577,12 @@ func (s *Server) uploadPart(w http.ResponseWriter, r *http.Request, id string, p
 		storedSize, copyErr = io.CopyBuffer(tmp, r.Body, buf)
 		if copyErr != nil {
 			tmp.Close()
-			os.Remove(tmpName)
 			jsonErr(w, "bad_request", "invalid encoded body", 400)
 			return
 		}
 		// Decode at most expected+1 bytes and reject trailing gzip members.
 		if _, err := tmp.Seek(0, io.SeekStart); err != nil {
 			tmp.Close()
-			os.Remove(tmpName)
 			jsonErr(w, "server_error", "seek failed", 500)
 			return
 		}
@@ -581,7 +602,6 @@ func (s *Server) uploadPart(w http.ResponseWriter, r *http.Request, id string, p
 		}
 		if err != nil || written != expected {
 			tmp.Close()
-			os.Remove(tmpName)
 			jsonErr(w, "bad_request", "invalid gzip part or decoded size", 400)
 			return
 		}
@@ -591,7 +611,6 @@ func (s *Server) uploadPart(w http.ResponseWriter, r *http.Request, id string, p
 			if n > 0 {
 				if _, werr := tmp.Write(buf[:n]); werr != nil {
 					tmp.Close()
-					os.Remove(tmpName)
 					jsonErr(w, "server_error", werr.Error(), 500)
 					return
 				}
@@ -603,55 +622,67 @@ func (s *Server) uploadPart(w http.ResponseWriter, r *http.Request, id string, p
 			}
 			if rerr != nil {
 				tmp.Close()
-				os.Remove(tmpName)
 				jsonErr(w, "bad_request", rerr.Error(), 400)
 				return
 			}
 		}
 		storedSize = written
 	}
-	tmp.Close()
+	if err := tmp.Close(); err != nil {
+		jsonErr(w, "server_error", "could not close part", 500)
+		return
+	}
 	if written == 0 {
-		os.Remove(tmpName)
 		jsonErr(w, "bad_request", "empty part", 400)
 		return
 	}
 	if written != expected {
-		os.Remove(tmpName)
 		jsonErr(w, "bad_request", "incorrect part size", 400)
 		return
 	}
 	checksum := h.SumHex()
 	if supplied := strings.TrimPrefix(strings.ToLower(r.Header.Get("X-Checksum")), "sha256:"); supplied != "" && supplied != checksum {
-		os.Remove(tmpName)
 		jsonErr(w, "checksum_mismatch", "part checksum mismatch", 400)
+		return
+	}
+	// State and encoding may have changed during the unlocked read.
+	mu := s.partLock(id)
+	mu.Lock()
+	defer mu.Unlock()
+	if err := r.Context().Err(); err != nil {
+		return
+	}
+	u := s.requireUploading(w, id)
+	if u == nil {
+		return
+	}
+	if !s.q.TouchUpload(ticket) {
+		jsonErr(w, "conflict", "upload slot no longer active", 409)
+		return
+	}
+	if !s.validPartEncoding(w, u, encoding) {
 		return
 	}
 	// idempotency: if part exists
 	if existing, err := s.st.GetPart(id, partNo); err == nil {
 		if existing.Checksum == checksum && existing.Size == written {
 			if info, statErr := os.Stat(existing.Path); statErr != nil || info.Size() != existing.StoredSize {
-				os.Remove(tmpName)
 				jsonErr(w, "corrupt_part", "stored part missing or truncated", 409)
 				return
 			}
-			os.Remove(tmpName)
 			w.WriteHeader(204)
 			return
 		}
 		// A part already acknowledged might be in use by completion; replacing
 		// it in place would invalidate the checksum. The client must start over.
-		os.Remove(tmpName)
 		jsonErr(w, "conflict", "part already uploaded with different content", 409)
 		return
 	} else if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, sql.ErrNoRows) {
-		os.Remove(tmpName)
 		jsonErr(w, "server_error", "could not read part metadata", 500)
 		return
 	}
 	finalPath := filepath.Join(dir, fmt.Sprintf("part-%06d", partNo))
 	if err := os.Rename(tmpName, finalPath); err != nil {
-		os.Remove(tmpName)
 		jsonErr(w, "server_error", err.Error(), 500)
 		return
 	}
@@ -676,20 +707,8 @@ func (s *Server) completeUpload(w http.ResponseWriter, r *http.Request, id strin
 	mu := s.partLock(id)
 	mu.Lock()
 	defer mu.Unlock()
-	u, err := s.st.GetUpload(id)
-	if err != nil {
-		jsonErr(w, "not_found", "upload not found", 404)
-		return
-	}
-	if s.st.IsExpired(u) {
-		s.st.DeleteUpload(id)
-		s.q.CancelTransfer(id)
-		s.syncQueue()
-		jsonErr(w, "expired", "upload expired", 410)
-		return
-	}
-	if u.Status != "uploading" {
-		jsonErr(w, "bad_request", "upload not in uploading state", 409)
+	u := s.requireUploading(w, id)
+	if u == nil {
 		return
 	}
 	parts, err := s.st.ListParts(id)
@@ -800,6 +819,9 @@ func (s *Server) deleteUpload(w http.ResponseWriter, r *http.Request, id string)
 			return
 		}
 	}
+	mu := s.partLock(id)
+	mu.Lock()
+	defer mu.Unlock()
 	s.q.CancelTransfer(id)
 	s.syncQueue()
 	s.st.DeleteUpload(id)

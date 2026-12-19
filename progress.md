@@ -1,0 +1,115 @@
+# TRANSFER.EXE — Lộ trình và nhật ký điều tra
+
+**Cập nhật:** 18/12/2026 23:14 (UTC+7) · **Giai đoạn:** đã hoàn tất vòng điều tra cục bộ đầu tiên trên `2.0.0-rc.2`.
+
+**Ưu tiên:** sửa nhận diện lượt tải trùng và khả năng tải tiếp. Đã tái hiện hai vấn đề độc lập trên `rc.2`; chưa biết nguyên nhân kết nối ngoài mạng bị ngắt.
+
+**Bước tiếp theo:** đo trên máy chủ thật khi còn nhanh và khi bắt đầu chậm, trước khi khởi động lại. So sánh thời gian chờ I/O, thời gian PUT, mã lỗi và số lượt tải với cùng một tệp. Chưa chạy thử nghiệm nhiều ngày hoặc thay đổi hạn mức RAM trên CasaOS.
+
+**Mục tiêu:** xác định vì sao tải xuống bị đứt giữa chừng và tốc độ thay đổi sau nhiều ngày chạy; sau đó đánh giá nén cho mọi loại tệp.
+
+**Phạm vi hiện tại:** tái hiện trên bản phát hành `2.0.0-rc.2` trong môi trường cách ly. Chưa thay đổi mã ứng dụng, dữ liệu CasaOS, cấu hình tunnel hoặc image trên Docker Hub. Các bản dưới đây là mốc dự kiến.
+
+**Kiến trúc kiểm tra:** Chromium → proxy thử nghiệm trên loopback → container Go/SQLite. Đối chiếu phía trình duyệt với `/api/queue/status`, phản hồi HTTP và SHA-256. Máy ngoài mạng và Cloudflare Tunnel thật là phép kiểm tra riêng.
+
+## Dữ kiện ban đầu
+
+Người dùng thử trên cùng một máy ngoài mạng, khác ISP với máy chủ. Hai lần lỗi xảy ra **khi đã tải được một phần**. Đơn vị theo giao diện người dùng báo lại.
+
+| Trạng thái | Tệp | `COMPRESS` | Upload | Download |
+|---|---|---|---:|---:|
+| Trước cài lại, máy chủ đã chạy khoảng 5 ngày | ZIP 616,8 MB | `off` | 1,1 MB/s | 2 lần đứt, 1 lần đạt 17,6 MB/s |
+| Sau cài mới | PK 2,7 GB | `off` | 13,6 MB/s | 17,2 MB/s |
+| Sau cài mới | ZIP 2 GB | `auto` | 19,5 MB/s | 11,6 MB/s |
+
+Tệp, thời điểm và trạng thái cài đặt thay đổi giữa các lần đo. Chưa xác định nguyên nhân hoặc tỷ lệ nén thực tế. Không dùng mốc tốc độ cũ làm tiêu chí đạt.
+
+## Lộ trình
+
+### 1. Điều tra trên `rc.2`
+
+- [x] Xác nhận phiên bản và nguồn dữ liệu; tách lỗi mở `/bin/sh` khỏi đường truyền. Image `scratch` không có shell; dashboard chạy bằng `/transfer --dashboard-once`.
+- [x] Đối chứng tải bình thường và ngắt luồng giữa một phần 4 MiB. Đếm số GET, vị trí dừng, dữ liệu được lưu và lượt còn giữ.
+- [x] Yêu cầu lại phần thiếu bằng `Range`. Kiểm tra `206`, `Content-Range`, SHA-256 sau ghép và thời điểm giải phóng lượt.
+- [x] Đối chiếu tải đủ, ngắt kết nối và tải tiếp với một người thứ hai chờ lượt. Phân biệt chờ hữu hạn và lượt bị rò rỉ.
+- [x] Kiểm tra `off` và `auto` trên cùng dữ liệu có thể nén và ZIP; ghi số byte PUT và phương thức thực tế.
+- [x] So sánh hai GET đồng thời khi trùng và khác `User-Agent`. Xác nhận việc giải phóng lượt dùng chung quá sớm.
+- [x] Kiểm tra ngắn hạn việc tích lũy tài nguyên và ảnh hưởng của giới hạn RAM. Thử 24–120 giờ thuộc giai đoạn 4.
+- [x] Tổng hợp nguyên nhân đã tái hiện, giả thuyết còn mở và đề xuất ưu tiên.
+
+### 2. `2.0.0-rc.3` — độ ổn định và chẩn đoán (đề xuất)
+
+- [ ] `web/app_download.js`, `internal/httpx/server.go`: kiểm thử đứt giữa phần và ở biên phần; tải tiếp từ byte đã ghi. Xác thực phiên bản tệp, `206` và phạm vi trước khi nối. Với `200`, `202` hoặc `416`, không nối dữ liệu chưa xác minh. Giữ phương thức tải gốc của trình duyệt.
+- [ ] `internal/queue/queue.go`, `internal/httpx/server.go`, `web/app_download.js`: kiểm thử hai lượt tải độc lập trùng IP, `User-Agent` và tệp. Phân biệt phiên tải với yêu cầu nối tiếp của cùng phiên; hủy B không được giải phóng lượt của A. Giữ tương thích tải trực tiếp.
+- [ ] `web/app.js`: kiểm thử hủy và thử lại; ngắt request upload cũ, tránh để lượt cũ ảnh hưởng lượt mới.
+- [ ] `internal/status`, `internal/dashboard`: phân biệt byte gốc, byte truyền, thời gian chờ, ghi đĩa, xác minh và số lần thử lại. Theo dõi RAM, goroutine, SQLite/WAL và thời gian dọn dẹp. Không ghi URL chia sẻ, tên tệp cá nhân, token hoặc cookie.
+- [ ] Kiểm thử mất mạng và tải lại trên Chromium, đối chiếu SHA-256, chạy `go test ./...`, `go test -race ./...`, `go vet ./...` và kiểm tra Linux trong giới hạn RAM 256 MiB.
+
+### 3. `2.0.0-rc.4` — nén mọi định dạng (đề xuất)
+
+- [ ] Giữ `off`. Với `auto`, thử nén từng phần cho mọi MIME, chỉ gửi dạng nén khi có lợi. Với `force`, nén mọi phần và báo rõ nếu client thiếu hỗ trợ.
+- [ ] Kiểm tra `web/app.js`, `internal/httpx/server.go`, `internal/storage/storage.go`: hỗ trợ phần raw/gzip xen kẽ, đọc được dữ liệu cũ, giới hạn kích thước giải nén và tiếp tục phiên sau khi đổi cấu hình.
+- [ ] Đánh giá nén khi tải xuống riêng với tải tiếp theo byte gốc. Đo CPU, dung lượng truyền và SHA-256 trên ZIP, video, ảnh, văn bản, tệp hỗn hợp và tệp không có đuôi.
+
+### 4. `2.0.0-rc.5` → `2.0.0` — kiểm chứng dài hạn
+
+- [ ] Dùng cùng tệp, cùng máy, cùng phiên bản; so sánh LAN và tunnel, mỗi cấu hình ít nhất 3 lần. Ghi trung vị, số lần lỗi và thời gian từ bấm tải đến khi hoàn tất.
+- [ ] Đo tại 0/24/48/72/120 giờ. Khi chậm, ghi trạng thái trước khi khởi động lại. Chỉ thay đổi từng yếu tố khi được phép: ứng dụng giữ nguyên `/data`, sau đó mới xét `cloudflared` riêng.
+- [ ] Chỉ đề xuất bản ổn định khi đã kiểm tra tính toàn vẹn, hàng đợi, tài nguyên, tương thích dữ liệu cũ, sao lưu và khôi phục.
+
+## Nhật ký bằng chứng
+
+| Mốc (UTC+7) | Phép kiểm tra | Kết quả và giới hạn |
+|---|---|---|
+| 18/12 23:02 | Kiểm tra image cục bộ trong Ubuntu 22.04 WSL | Linux/amd64 `hoantrieu/file-transfer-exe:2.0.0-rc.2`, digest `sha256:e2aac363924d64dc1450876daef0bddee282b34edae15fc435433a11d3c0bd54`. Mã nguồn có thay đổi chưa commit so với `a639467`, nên dùng image đã phát hành để đo. |
+| 18/12 23:05 | `go test -race -count=1 ./internal/queue ./internal/httpx ./internal/storage` | Cả ba gói đạt. Không bao gồm kết nối qua tunnel thật. |
+| 18/12 23:05 | Chromium, `off`, ZIP 11.946.128 byte, proxy ngắt sau 5 MiB trong phần thứ hai | Đối chứng: lưu đủ, SHA-256 khớp. Khi bị ngắt: `ERR_CONTENT_LENGTH_MISMATCH`, 1 GET, đã ghi tạm 4.194.304 byte rồi hủy, tệp đích 0 byte, báo `DOWNLOAD FAILED - TRY AGAIN`. Queue ngay sau lỗi: 0 đang tải, 0 chờ. Chỉ thay hộp thoại chọn tệp bằng tệp riêng của Chromium (OPFS); dùng luồng ghi thật. |
+| 18/12 23:05 | Ghép hai yêu cầu `Range` độc lập tại byte 4.194.304 | Hai phản hồi `206`, `Content-Range: bytes 4194304-11946127/11946128`, SHA-256 khớp, chưa có `ETag`. Sau khi nhận byte cuối vẫn có 1 lượt đang giữ. Client B vào hàng chờ `202`; lần đo đầu kiểm tra tải của B thất bại, cần ghi trạng thái chi tiết trước khi kết luận. |
+| 18/12 23:06 | Lặp lại phép ngắt và ghi trạng thái vé B mỗi giây | Tái hiện cùng lỗi trình duyệt. B chờ ở giây 0, 10, 20; nhận lượt và HTTP `200` sau 28,078 giây tính từ khi B xin lượt. SHA-256 khớp, hàng đợi về 0/0. Chưa xác định lý do lần đo đầu của B thất bại. |
+| 18/12 23:06 | So sánh `off`/`auto` trong Chromium | 8/8 lượt khớp SHA-256 sau tải xuống. Xem bảng dưới. |
+| 18/12 23:08 | Hai đợt, mỗi đợt 100 GET tuần tự trên tệp 24 MiB, `off`, `/data` trên lớp ghi Docker | Mỗi đợt: 50 ngắt sau 128 KiB, 50 tải đủ. Tổng 100/100 tệp tải đủ khớp SHA-256. Sau từng GET hàng đợi về 0/0, thời gian quan sát lâu nhất 20,84 ms. Đây là thử ngắn, mỗi GET có `User-Agent` riêng. |
+| 18/12 23:09 | Hai GET cùng tệp chạy đồng thời, `MAX_DOWNLOADS=1` | Lặp lại hai lần với cùng IP và `User-Agent`: A và B đều nhận `200`, bộ đếm chỉ ghi 1. C khác `User-Agent` vào hàng chờ `202`. Đóng B, C nhận `200` khi A vẫn mở. C tải xong, số lượt về 0 dù A chưa đọc hết. A và C đều khớp SHA-256. |
+| 18/12 23:09 | Đối chứng đổi `User-Agent` của B, giữ cùng IP và tệp trong lần thử | A nhận `200`, B nhận `202`, sau khi A hoàn tất B nhận `200`; cả hai khớp SHA-256. |
+| 18/12 23:10 | Bộ nhớ sau 5 tệp × 24 MiB | `docker stats` báo 132,2 MiB; cgroup ghi `active_file` ~120 MiB, `anon` ~7,95 MiB; RSS tiến trình 17.560 KiB. `oom_kill=0`. Cần kiểm tra khi dữ liệu vượt giới hạn RAM. |
+| 18/12 23:11 | Thêm 7 tệp × 24 MiB, tổng 288 MiB trên container giới hạn 256 MiB | 7/7 SHA-256 khớp. RSS 17.732 KiB, `anon` ~8,05 MiB, `oom_kill=0`. Một lượt upload và hoàn tất mất 1,897 giây, 6 lượt khác 0,196–0,296 giây. Tiếp tục so sánh hai hạn mức bên dưới. |
+| 18/12 23:12–23:13 | Hai container mới, 256 và 512 MiB, 12 lượt × 320 MiB | 12/12 SHA-256 khớp. Cả hai cấu hình có PUT chậm ở các vị trí khác nhau. Đã dừng toàn bộ container và proxy thử nghiệm cục bộ. |
+
+### Phân biệt ba tình huống tải xuống
+
+1. **Đứt giữa chừng:** `web/app_download.js:259–299` hủy luồng ghi sau lỗi, không có vòng thử lại. Trong hai lần thử, hàng đợi trống khi ứng dụng báo lỗi. Proxy đã được chủ động đặt để ngắt; chưa chứng minh bên nào đã cắt hai lượt tải thực tế.
+2. **Giữ lượt sau Range:** `internal/httpx/server.go:1138–1146` chỉ trả lượt ngay sau phản hồi toàn tệp không Range. `internal/queue/queue.go` đặt thời hạn giữ lượt tải xuống 30 giây kể từ hoạt động cuối. Đây là cơ chế hỗ trợ tải tiếp có thể khiến người kế tiếp phải chờ.
+3. **Hai GET dùng chung lượt:** `downloadKey` ghép IP, 128 byte đầu của `User-Agent` và ID tệp (`internal/httpx/server.go:1227–1233`). `AcquireDownload` trả vé hiện có, `ReleaseDownload` xóa theo khóa, không đếm các luồng cùng khóa (`internal/queue/queue.go:308–319,376–384`). Hậu quả quan sát được là cấp lượt sớm và báo thiếu số luồng, chưa có bằng chứng trực tiếp gây đứt kết nối.
+
+### Nén: tổng byte nội dung của ba PUT mỗi tệp
+
+Hai container cùng image, mỗi container 256 MiB RAM, `MAX_UPLOADS=MAX_DOWNLOADS=1`, dữ liệu thử trong `tmpfs`. Mỗi hàng dùng cùng dãy byte cho hai chế độ. Không tính header hay chi phí TLS.
+
+| Mẫu thử | `off` | `auto` | Dạng lưu khi `auto` |
+|---|---:|---:|---|
+| ZIP bản Windows rc.1 trong `dist` | 11.946.128 | 11.946.128 | raw |
+| 9 MiB ký tự A, `text/plain` | 9.437.184 | 9.250 | gzip |
+| Chính 9 MiB đó, gắn `image/jpeg` để cô lập tác động MIME | 9.437.184 | 9.437.184 | raw |
+| Dữ liệu ZIP đã thay 64 KiB đầu bằng số 0, `application/octet-stream` | 11.946.128 | 11.867.377 | gzip |
+
+Mẫu cuối tiết kiệm khoảng 0,66% dù phần đầu rất dễ nén. Quyết định hiện dựa trên mẫu đầu và MIME (`web/app.js:275–285`, `internal/httpx/server.go:413–424`). Các GET mặc định nhận đủ byte gốc, không có `Content-Encoding`. Chưa biết ZIP 2 GB ngoài mạng dùng kiểu lưu nào.
+
+### RAM và I/O: có độ trễ cục bộ, chưa xác định nguyên nhân trên CasaOS
+
+Mỗi nhóm dùng chung một tệp ngẫu nhiên 320 MiB cho cả hai hạn mức; nhóm Windows và nhóm Linux sinh mẫu riêng. Thứ tự mỗi nhóm: 256, 512, 512, 256, 256, 512 MiB. Mỗi lượt gồm tạo phiên, 80 PUT **tuần tự** × 4 MiB, hoàn tất rồi tải về kiểm SHA-256. Bảng tính thời gian từ tạo phiên đến khi nhận kết quả hoàn tất, không tính tải về. `COMPRESS=off`, Docker trên WSL, dữ liệu trên lớp ghi của container, không qua Cloudflare. Trình duyệt thực dùng tối đa ba PUT song song.
+
+| Nơi chạy client | RAM container | Ba lần upload (giây) | Trung vị | PUT chậm nhất |
+|---|---:|---:|---:|---:|
+| Windows → WSL | 256 MiB | 5,123 / 5,206 / 5,023 | 5,123 s | 1,999 s |
+| Windows → WSL | 512 MiB | 4,983 / 4,186 / 2,982 | 4,186 s | 1,836 s |
+| Trong WSL | 256 MiB | 2,150 / 5,404 / 4,503 | 4,503 s | 1,664 s |
+| Trong WSL | 512 MiB | 2,241 / 2,929 / 2,316 | 2,316 s | 0,412 s |
+
+Hai container không có sự kiện OOM. Sau mỗi bên 6 lượt, `io.pressure` (`full total`) tích lũy khoảng 5,57 giây ở 256 MiB và 1,98 giây ở 512 MiB. Đây là thời gian chờ I/O của cả nhóm tiến trình, không thể gán trực tiếp cho một PUT. Bộ nhớ đệm tệp giải thích phần lớn mức dùng RAM tăng trong thử nghiệm ngắn. Chưa đủ dữ liệu để kết luận rò rỉ bộ nhớ, khuyến nghị đổi RAM mặc định hay quy lỗi cho uptime.
+
+### Bằng chứng còn cần từ máy chủ thật
+
+- [ ] Lúc khỏe và lúc chậm: ghi phiên bản `/api/healthz`, thời gian chạy app và tunnel, RAM, CPU, dung lượng trống, I/O đĩa, SQLite/WAL, thời điểm dọn dẹp và `/api/queue/status`. Phân biệt bộ nhớ tiến trình với bộ nhớ đệm tệp.
+- [ ] Khi lỗi giữa chừng: đối chiếu giờ có múi giờ, số byte đã nhận, trạng thái HTTP, lỗi trình duyệt, `CF-Ray` nếu có và lỗi `cloudflared` cùng thời điểm. Không đưa mã phiên hoặc liên kết riêng vào nhật ký.
+- [ ] So sánh cùng tệp, cùng máy và cùng chế độ nén trước/sau mỗi thay đổi. Nếu chỉ tunnel chậm thì kiểm tra đường truyền và tunnel; nếu LAN cùng chậm thì ưu tiên đo ứng dụng và ổ đĩa. Không xóa `/data` để thử nghiệm.
+
+**Tái kiểm tra cục bộ:** mã thử tạm trong `%LOCALAPPDATA%\Temp\opencode` gồm `rc2-cut-proxy.go`, `playwright-test-rc2-transfer.js`, `rc2-cycles.go`. Chỉ dùng với container thử dùng một lần trên loopback. Các tệp này không thuộc kho mã và có thể bị hệ điều hành dọn. Không có tác vụ theo dõi chạy nền sau vòng thử này.

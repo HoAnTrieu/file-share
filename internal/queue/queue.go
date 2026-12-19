@@ -66,6 +66,7 @@ type ticket struct {
 	lastSeen     time.Time
 	startedAt    time.Time
 	lastActivity time.Time
+	inFlight     int
 	total        int64
 	done         int64
 	speed        float64
@@ -382,13 +383,33 @@ func (m *Manager) ReleaseDownload(key string) {
 	m.tickLocked(m.now())
 }
 
-func (m *Manager) TouchUpload(key string) {
+// BeginPart bounds concurrent body readers per upload to the browser's three
+// workers. A late return must release its original ticket, even after a retry.
+func (m *Manager) BeginPart(ticketID string) (release func()) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	now := m.now()
-	if t := m.up.active[key]; t != nil {
-		t.lastActivity = now
+	t := m.byID[ticketID]
+	if t == nil || t.lane != LaneUpload || t.state != StateActive || t.inFlight >= 3 {
+		return nil
 	}
+	t.inFlight++
+	t.lastActivity = m.now()
+	return func() {
+		m.mu.Lock()
+		t.inFlight--
+		m.mu.Unlock()
+	}
+}
+
+func (m *Manager) TouchUpload(ticketID string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	t := m.byID[ticketID]
+	if t == nil || t.lane != LaneUpload || t.state != StateActive {
+		return false
+	}
+	t.lastActivity = m.now()
+	return true
 }
 
 func (m *Manager) UpdateUpload(key string, done int64) {

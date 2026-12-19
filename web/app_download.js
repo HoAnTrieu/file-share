@@ -117,7 +117,7 @@ async function load() {
   const area = $("downloadArea");
   area.innerHTML = `
     <div class="panel">
-      <div style="font-size:18px; margin-bottom:4px">${escapeHtml(info.name)}</div>
+      <div class="download-name">${escapeHtml(info.name)}</div>
       <div class="muted">${formatBytes(info.size)} · <span id="expLeft" class="countdown">-</span></div>
       <div class="muted">${info.downloadLimit>0 ? (info.downloadLimit-info.downloads)+" downloads remaining" : "unlimited downloads"}</div>
     </div>

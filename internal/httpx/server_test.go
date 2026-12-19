@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -298,6 +299,209 @@ func TestClientIPNormalizesMappedIPv4(t *testing.T) {
 	r.Header.Set("X-Real-IP", "192.0.2.6")
 	if got := srv.clientIP(r); got != "192.0.2.6" {
 		t.Fatalf("real IP = %s", got)
+	}
+}
+
+type gatedPartBody struct {
+	*bytes.Reader
+	started chan<- struct{}
+	release <-chan struct{}
+	once    sync.Once
+}
+
+func (b *gatedPartBody) Read(p []byte) (int, error) {
+	b.once.Do(func() {
+		close(b.started)
+		<-b.release
+	})
+	return b.Reader.Read(p)
+}
+
+// Hold the request at the first body read so the test controls publication order.
+func pausePart(t *testing.T, srv *Server, id, n, encoding string, data []byte) func() int {
+	t.Helper()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan struct{})
+	req := httptest.NewRequest("PUT", "/api/uploads/"+id+"/parts/"+n, &gatedPartBody{
+		Reader: bytes.NewReader(data), started: started, release: release,
+	})
+	req.Header.Set("X-Part-Encoding", encoding)
+	w := httptest.NewRecorder()
+	go func() {
+		defer close(done)
+		srv.uploadPart(w, req, id, n)
+	}()
+	unblock := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(unblock)
+	select {
+	case <-started:
+	case <-done:
+		t.Fatalf("part %s rejected before read: %d %s", n, w.Code, w.Body)
+	case <-time.After(3 * time.Second):
+		t.Fatalf("part %s blocked before body read", n)
+	}
+	return func() int {
+		t.Helper()
+		unblock()
+		select {
+		case <-done:
+			return w.Code
+		case <-time.After(3 * time.Second):
+			t.Fatalf("part %s blocked after body read", n)
+			return 0
+		}
+	}
+}
+
+func TestPartsOfOneUploadCanReceiveConcurrently(t *testing.T) {
+	srv, _ := newTestServerCaps(t, 1, 1)
+	u, err := srv.st.CreateUpload("parallel.bin", 3072, "application/octet-stream", 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := pausePart(t, srv, u.ID, "1", "", bytes.Repeat([]byte("a"), 1024))
+	second := pausePart(t, srv, u.ID, "2", "", bytes.Repeat([]byte("b"), 1024))
+	third := pausePart(t, srv, u.ID, "3", "", bytes.Repeat([]byte("c"), 1024))
+	if got := srv.q.Counts().UploadActive; got != 1 {
+		t.Fatalf("three parts occupied %d upload slots", got)
+	}
+	if res, err := srv.RunCleanup(); err != nil || res.Total() != 0 {
+		t.Fatalf("cleanup during reception: %+v, %v", res, err)
+	}
+	w := httptest.NewRecorder()
+	srv.uploadPart(w, httptest.NewRequest("PUT", "/", strings.NewReader(strings.Repeat("a", 1024))), u.ID, "1")
+	if w.Code != 429 {
+		t.Errorf("expected backpressure on excess request, got %d", w.Code)
+	}
+	if third() != 204 || second() != 204 || first() != 204 {
+		t.Fatal("concurrent part failed")
+	}
+	if got := srv.st.ReceivedBytes(u.ID); got != 3072 {
+		t.Fatalf("received %d bytes", got)
+	}
+}
+
+func TestDisabledGzipRejectedBeforeReadingBody(t *testing.T) {
+	srv, _ := newTestServer(t)
+	u, err := srv.st.CreateUpload("file.txt", 1024, "text/plain", 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := strings.NewReader("should not be read")
+	req := httptest.NewRequest("PUT", "/", body)
+	req.Header.Set("X-Part-Encoding", "gzip")
+	w := httptest.NewRecorder()
+	srv.uploadPart(w, req, u.ID, "1")
+	if w.Code != 400 || int64(body.Len()) != body.Size() {
+		t.Fatalf("status %d, consumed %d bytes", w.Code, body.Size()-int64(body.Len()))
+	}
+}
+
+func TestConcurrentPartPublication(t *testing.T) {
+	data := bytes.Repeat([]byte("a"), 1024)
+	other := bytes.Repeat([]byte("b"), 1024)
+	var encoded bytes.Buffer
+	gz := gzip.NewWriter(&encoded)
+	if _, err := gz.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, encoding, part string
+		body                 []byte
+		want                 int
+	}{
+		{"raw after gzip", "", "2", other, 400},
+		{"same gzip retry", "gzip", "1", encoded.Bytes(), 204},
+		{"different gzip part", "gzip", "2", encoded.Bytes(), 204},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, _ := newTestServer(t)
+			srv.cfg.CompressionMode = "auto"
+			u, err := srv.st.CreateUpload("file.txt", 2048, "text/plain", 7)
+			if err != nil {
+				t.Fatal(err)
+			}
+			late := pausePart(t, srv, u.ID, tc.part, tc.encoding, tc.body)
+			first := pausePart(t, srv, u.ID, "1", "gzip", encoded.Bytes())
+			if got := first(); got != 204 {
+				t.Fatalf("first gzip part: %d", got)
+			}
+			if got := late(); got != tc.want {
+				t.Fatalf("late part: %d, want %d", got, tc.want)
+			}
+			wantBytes := int64(1024)
+			if tc.want == 204 && tc.part == "2" {
+				wantBytes = 2048
+			}
+			if got := srv.st.ReceivedBytes(u.ID); got != wantBytes {
+				t.Fatalf("published %d bytes, want %d", got, wantBytes)
+			}
+			files, err := os.ReadDir(srv.st.BlobDir(u.ID))
+			if err != nil || len(files) != int(wantBytes/1024) {
+				t.Fatalf("unexpected files after publication: %v %v", files, err)
+			}
+		})
+	}
+}
+
+func TestStalledPartRechecksUpload(t *testing.T) {
+	for _, state := range []string{"complete", "deleted", "expired", "conflicting retry", "cancelled ticket"} {
+		t.Run(state, func(t *testing.T) {
+			srv, _ := newTestServerCaps(t, 1, 1)
+			u, err := srv.st.CreateUpload("file.bin", 1024, "application/octet-stream", 7)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data := bytes.Repeat([]byte("a"), 1024)
+			late := pausePart(t, srv, u.ID, "1", "", data)
+			w := httptest.NewRecorder()
+			want := 409
+			switch state {
+			case "complete", "conflicting retry":
+				if state == "conflicting retry" {
+					data = bytes.Repeat([]byte("b"), 1024)
+				}
+				first := pausePart(t, srv, u.ID, "1", "", data)
+				if got := first(); got != 204 {
+					t.Fatalf("first part: %d", got)
+				}
+				if state == "complete" {
+					srv.completeUpload(w, httptest.NewRequest("POST", "/", nil), u.ID)
+					if w.Code != 200 {
+						t.Fatalf("completion failed: %d", w.Code)
+					}
+				}
+			case "deleted":
+				srv.deleteUpload(w, httptest.NewRequest("DELETE", "/", nil), u.ID)
+				want = 404
+			case "expired":
+				srv.st.Exec("UPDATE uploads SET expires_at=1 WHERE id=?", u.ID)
+				want = 410
+			case "cancelled ticket":
+				srv.q.CancelTransfer(u.ID)
+			}
+			if got := late(); got != want {
+				t.Errorf("late part: %d, want %d", got, want)
+			}
+			if state == "complete" || state == "conflicting retry" {
+				part, err := srv.st.GetPart(u.ID, 1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got, err := os.ReadFile(part.Path); err != nil || !bytes.Equal(got, data) {
+					t.Fatalf("published bytes changed: %v", err)
+				}
+			} else if got := srv.st.ReceivedBytes(u.ID); got != 0 {
+				t.Errorf("published %d bytes after invalidation", got)
+			}
+			if state != "conflicting retry" && srv.q.Counts().UploadActive != 0 {
+				t.Error("upload slot still active")
+			}
+		})
 	}
 }
 
