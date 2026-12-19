@@ -201,7 +201,7 @@ async function startUpload() {
       currentQueueTicket = null;
       const cleanup = new AbortController();
       const timer = setTimeout(() => cleanup.abort(), 5000);
-      await fetch(`/api/queue/${encodeURIComponent(ticket)}`, {method:"DELETE",signal:cleanup.signal}).catch(()=>{});
+      await fetch(`/api/queue/${encodeURIComponent(ticket)}`, {method:"DELETE",keepalive:true,signal:cleanup.signal}).catch(()=>{});
       clearTimeout(timer);
     }
     activeUpload = null;
@@ -249,13 +249,15 @@ async function startUploadInner(signal) {
   }
   currentUpload = { uploadId, chunkSize, totalParts, file: f, compression };
   currentQueueTicket = queue && queue.ticketId ? queue.ticketId : null;
-  try { localStorage.setItem("pendingUpload", JSON.stringify({uploadId, name: f.name, size: f.size, lastModified: f.lastModified, type: f.type})); } catch (e) {}
   if (queue && queue.state !== "active") {
     $("cancelBtn").style.display = "none";
     await waitForUpload(queue.ticketId);
   } else {
     $("cancelBtn").style.display = "inline-block";
   }
+  if (signal.aborted) return;
+  // A queue reservation alone is not resumable file data.
+  try { localStorage.setItem("pendingUpload", JSON.stringify({uploadId, name: f.name, size: f.size, lastModified: f.lastModified, type: f.type})); } catch (e) {}
   await uploadAll(signal);
 }
 
@@ -400,7 +402,7 @@ async function uploadAll(signal) {
   const cinfo = await cres.json();
   currentQueueTicket = null;
   hideQueuePanel();
-  try { localStorage.removeItem("pendingUpload"); } catch (e) {}
+  forgetPending(u.uploadId);
   showShare(cinfo.downloadUrl, cinfo.expiresAt);
 }
 
@@ -495,18 +497,36 @@ function cancelUpload() {
 $("cancelBtn").addEventListener("click", cancelUpload);
 $("queueCancel").addEventListener("click", cancelUpload);
 
+window.addEventListener("pagehide", () => {
+  if (!activeUpload) return;
+  QueueUI.release(currentQueueTicket);
+  currentQueueTicket = null;
+  cancelUpload();
+});
+
 if (window.QueueUI) QueueUI.startLaneStatus($("laneStatus"));
 
-// Resume on load
-(async () => {
-  const raw = localStorage.getItem("pendingUpload");
-  if (!raw) return;
+function forgetPending(uploadId) {
   try {
+    const pending = JSON.parse(localStorage.getItem("pendingUpload"));
+    if (pending?.uploadId === uploadId) localStorage.removeItem("pendingUpload");
+  } catch (e) {}
+}
+
+// A read-only probe must never reserve a slot on page load.
+(async () => {
+  try {
+    const raw = localStorage.getItem("pendingUpload");
+    if (!raw) return;
     const p = JSON.parse(raw);
     const r = await fetch(`/api/uploads/${p.uploadId}?peek=1`);
-    if (!r.ok) { localStorage.removeItem("pendingUpload"); return; }
+    if (!r.ok) {
+      if (r.status === 404 || r.status === 410) forgetPending(p.uploadId);
+      return;
+    }
     const s = await r.json();
-    if (s.status === "ready") { localStorage.removeItem("pendingUpload"); return; }
+    if (selectedFile || activeUpload || localStorage.getItem("pendingUpload") !== raw) return;
+    if (s.status !== "uploading" || !s.receivedParts?.length) { forgetPending(p.uploadId); return; }
     // rebuild a File? can't re-read file after refresh. Prompt user to reselect same file.
     toast("RESUME: RESELECT THE SAME FILE");
   } catch (e) {}

@@ -390,7 +390,7 @@ async function downloadFile(info) {
   }, 3000);
 }
 
-$("queueCancel").addEventListener("click", () => {
+function cancelWaitingDownload() {
   if (queueCtl) queueCtl.cancel();
   queueCtl = null;
   activeQueueTicket = null;
@@ -401,6 +401,11 @@ $("queueCancel").addEventListener("click", () => {
   const btn = $("dlBtn");
   if (btn) btn.disabled = false;
   toast("CANCELLED");
+}
+$("queueCancel").addEventListener("click", cancelWaitingDownload);
+window.addEventListener("pagehide", () => {
+  // The browser owns an already-started native download, not this page.
+  if (queueCtl) cancelWaitingDownload();
 });
 
 if (window.QueueUI) QueueUI.startLaneStatus($("laneStatus"));

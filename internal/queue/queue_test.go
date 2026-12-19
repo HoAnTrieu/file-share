@@ -98,6 +98,51 @@ func TestLeaseTimeoutFreesSlot(t *testing.T) {
 	}
 }
 
+func TestDisconnectedPromotionDoesNotRestartLease(t *testing.T) {
+	for _, download := range []bool{false, true} {
+		m, clock, _ := newTest(t, 1, 1)
+		join := func(key string) Status {
+			var s Status
+			if download {
+				s, _ = m.AcquireDownload("", key, 100)
+			} else {
+				s, _ = m.AcquireUpload(key, 100)
+			}
+			return s
+		}
+		a, b, c := join("a"), join("b"), join("c")
+		clock.add(PollTimeout - time.Second)
+		m.Status(c.TicketID)
+		m.Cancel(a.TicketID)
+		clock.add(2 * time.Second)
+		if got, _ := m.Status(c.TicketID); got.State != "active" {
+			t.Errorf("download=%t: abandoned B blocked C: %+v", download, got)
+		}
+		if _, err := m.Status(b.TicketID); err == nil {
+			t.Error("abandoned B still present")
+		}
+	}
+}
+
+func TestPromotedClientCanClaimBeforePollDeadline(t *testing.T) {
+	m, clock, _ := newTest(t, 1, 1)
+	a, _ := m.AcquireUpload("a", 100)
+	b, _ := m.AcquireUpload("b", 100)
+	clock.add(PollTimeout - time.Second)
+	m.Cancel(a.TicketID)
+	if got, err := m.Status(b.TicketID); err != nil || got.State != "active" {
+		t.Fatal("promotion not acknowledged")
+	}
+	clock.add(PollTimeout + time.Second)
+	if got, err := m.Status(b.TicketID); err != nil || got.State != "active" {
+		t.Fatal("live ticket expired early")
+	}
+	clock.add(UploadLease)
+	if _, err := m.Status(b.TicketID); !errors.Is(err, ErrNotFound) {
+		t.Fatal("polling kept idle upload alive")
+	}
+}
+
 func TestWaitingDisconnectLeavesQueue(t *testing.T) {
 	m, clock, _ := newTest(t, 1, 1)
 	m.AcquireUpload("a", 100)

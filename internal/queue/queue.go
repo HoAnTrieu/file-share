@@ -58,21 +58,22 @@ type Status struct {
 }
 
 type ticket struct {
-	id           string
-	lane         Lane
-	key          string
-	transferID   string
-	state        State
-	lastSeen     time.Time
-	createdAt    time.Time
-	startedAt    time.Time
-	lastActivity time.Time
-	inFlight     int
-	total        int64
-	done         int64
-	speed        float64
-	lastDone     int64
-	lastSample   time.Time
+	id            string
+	lane          Lane
+	key           string
+	transferID    string
+	state         State
+	lastSeen      time.Time
+	awaitingClaim bool
+	createdAt     time.Time
+	startedAt     time.Time
+	lastActivity  time.Time
+	inFlight      int
+	total         int64
+	done          int64
+	speed         float64
+	lastDone      int64
+	lastSample    time.Time
 }
 
 type lane struct {
@@ -203,7 +204,11 @@ func (m *Manager) tickLocked(now time.Time) {
 			if t == nil {
 				continue
 			}
-			if now.Sub(t.lastActivity) > lease && !(t.lane == LaneDownload && t.inFlight > 0) {
+			expired := now.Sub(t.lastActivity) > lease
+			if t.awaitingClaim {
+				expired = now.Sub(t.lastSeen) > PollTimeout
+			}
+			if expired && !(t.lane == LaneDownload && t.inFlight > 0) {
 				m.removeTicketLocked(l, t)
 				if m.log != nil {
 					m.log(fmt.Sprintf("%s slot freed (timeout)", l.lane))
@@ -218,7 +223,8 @@ func (m *Manager) tickLocked(now time.Time) {
 			t.startedAt = now
 			m.wait += now.Sub(t.createdAt)
 			t.lastActivity = now
-			t.lastSeen = now
+			// Promotion is not a heartbeat. Keep the last actual poll deadline.
+			t.awaitingClaim = true
 			t.lastSample = now
 			l.active[t.key] = t
 			l.order = append(l.order, t.key)
@@ -302,6 +308,9 @@ func (m *Manager) AcquireUploadTicket(key string, total int64, expected string) 
 	if t := l.byKey[key]; t != nil {
 		if t.state == StateWaiting {
 			t.lastSeen = now
+		} else if t.awaitingClaim {
+			t.awaitingClaim = false
+			t.lastActivity = now
 		}
 		return m.statusLocked(l, t), nil
 	}
@@ -367,6 +376,7 @@ func (m *Manager) BeginDownload(id string) bool {
 		return false
 	}
 	t.inFlight = 1
+	t.awaitingClaim = false
 	return true
 }
 
@@ -382,6 +392,9 @@ func (m *Manager) Status(ticketID string) (Status, error) {
 	l := m.lane(t.lane)
 	if t.state == StateWaiting {
 		t.lastSeen = now
+	} else if t.awaitingClaim {
+		t.awaitingClaim = false
+		t.lastActivity = now
 	}
 	return m.statusLocked(l, t), nil
 }
@@ -430,6 +443,7 @@ func (m *Manager) BeginPart(ticketID string) (release func()) {
 		return nil
 	}
 	t.inFlight++
+	t.awaitingClaim = false
 	t.lastActivity = m.now()
 	return func() {
 		m.mu.Lock()

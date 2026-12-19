@@ -1,14 +1,18 @@
 # TRANSFER.EXE — Lộ trình và nhật ký điều tra
 
-**Cập nhật:** 20/12/2026 · **Giai đoạn:** triển khai `2.0.0-rc.3` trên nhánh riêng, mốc rc.2 cục bộ `291e24f`.
+**Cập nhật:** 20/12/2026 · **Giai đoạn:** đã phát hành Docker `2.0.0-rc.3` (mã `b7be410`), chờ thử trên CasaOS.
 
-**Ưu tiên:** sửa nhận diện lượt tải trùng và khả năng tải tiếp. Đã tái hiện hai vấn đề độc lập trên `rc.2`; chưa biết nguyên nhân kết nối ngoài mạng bị ngắt.
+**Ưu tiên sau rc.3:** xử lý reload, hủy và kiểm tra kết nối của vé chờ.
+
+- [x] Docker rc.3: A giữ chỗ, B và C chờ. B reload, server vẫn ghi 2 người chờ và B thấy `RESUME: RESELECT THE SAME FILE` dù chưa gửi dữ liệu. Test đồng hồ giả xác nhận B mất kết nối được đôn lên vẫn chặn C sau hạn 20 giây ở cả hai hàng.
+- [x] Khi rời trang, gửi DELETE keepalive cho vé upload hoặc vé download đang chờ; chỉ nhắc tiếp tục nếu có phần đã lưu. Poll 2,5 giây, hủy truy vấn treo sau 6 giây. Khi đôn lượt chưa có xác nhận, giữ hạn 20 giây từ lần liên lạc cuối thay vì tự gia hạn thêm 30/60 giây. Không thay đổi lease của luồng đang truyền.
+- [x] Kiểm tra cục bộ `transfer-queue-local` 256 MiB: B reload còn 1 người chờ, C tiến lên; đóng tab, hủy, reload hàng tải xuống đều trả đúng vé. Reload sau phần 1/2 chỉ gửi lại phần 2. Go, race, vet, recovery đạt. Ba bài Chromium queue chạy đồng thời bị timeout, chạy riêng từng bài đều đạt. Chưa phát hành bản sửa này lên Docker Hub.
 
 **Bước tiếp theo:** đo trên máy chủ thật khi còn nhanh và khi bắt đầu chậm, trước khi khởi động lại. So sánh thời gian chờ I/O, thời gian PUT, mã lỗi và số lượt tải với cùng một tệp. Chưa chạy thử nghiệm nhiều ngày hoặc thay đổi hạn mức RAM trên CasaOS.
 
 **Mục tiêu:** xác định vì sao tải xuống bị đứt giữa chừng và tốc độ thay đổi sau nhiều ngày chạy; sau đó đánh giá nén cho mọi loại tệp.
 
-**Phạm vi hiện tại:** sửa mã và kiểm thử cục bộ; giữ nguyên CasaOS, tunnel và các image đã phát hành.
+**Docker Hub:** `hoantrieu/file-transfer-exe:2.0.0-rc.3` · `linux/amd64` · digest `sha256:52a17bde2c2f5884dbc2b7dc2a445d4b8075e74570b1aaa8f69cd8efe93e24a5`. Đã đối chiếu digest, chạy `--pull=always` ở 256 MiB, healthcheck đạt và `/api/healthz` trả `ok` đúng phiên bản. Digest rc.2 không đổi. Chưa thay đổi CasaOS hoặc tunnel.
 
 **Kiến trúc kiểm tra:** Chromium → proxy thử nghiệm trên loopback → container Go/SQLite. Đối chiếu phía trình duyệt với `/api/queue/status`, phản hồi HTTP và SHA-256. Máy ngoài mạng và Cloudflare Tunnel thật là phép kiểm tra riêng.
 
