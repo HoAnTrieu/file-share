@@ -64,6 +64,7 @@ type ticket struct {
 	transferID   string
 	state        State
 	lastSeen     time.Time
+	createdAt    time.Time
 	startedAt    time.Time
 	lastActivity time.Time
 	inFlight     int
@@ -90,6 +91,7 @@ type Manager struct {
 	down *lane
 	byID map[string]*ticket
 	log  func(string)
+	wait time.Duration
 }
 
 func New(maxUploads, maxDownloads int, log func(string)) *Manager {
@@ -138,10 +140,15 @@ func (m *Manager) newTicket(l *lane, key, transferID string, total int64, now ti
 		transferID:   transferID,
 		state:        state,
 		lastSeen:     now,
+		createdAt:    now,
 		startedAt:    now,
 		lastActivity: now,
 		total:        total,
 		lastSample:   now,
+	}
+	if l.lane == LaneDownload {
+		t.key = t.id
+		key = t.id
 	}
 	m.byID[t.id] = t
 	l.byKey[key] = t
@@ -196,7 +203,7 @@ func (m *Manager) tickLocked(now time.Time) {
 			if t == nil {
 				continue
 			}
-			if now.Sub(t.lastActivity) > lease {
+			if now.Sub(t.lastActivity) > lease && !(t.lane == LaneDownload && t.inFlight > 0) {
 				m.removeTicketLocked(l, t)
 				if m.log != nil {
 					m.log(fmt.Sprintf("%s slot freed (timeout)", l.lane))
@@ -209,6 +216,7 @@ func (m *Manager) tickLocked(now time.Time) {
 			l.waiting = l.waiting[1:]
 			t.state = StateActive
 			t.startedAt = now
+			m.wait += now.Sub(t.createdAt)
 			t.lastActivity = now
 			t.lastSeen = now
 			t.lastSample = now
@@ -279,11 +287,18 @@ func (m *Manager) sample(t *ticket, now time.Time, done int64) {
 }
 
 func (m *Manager) AcquireUpload(key string, total int64) (Status, error) {
+	return m.AcquireUploadTicket(key, total, "")
+}
+
+func (m *Manager) AcquireUploadTicket(key string, total int64, expected string) (Status, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := m.now()
 	m.tickLocked(now)
 	l := m.up
+	if expected != "" && (l.byKey[key] == nil || l.byKey[key].id != expected) {
+		return Status{}, ErrNotFound
+	}
 	if t := l.byKey[key]; t != nil {
 		if t.state == StateWaiting {
 			t.lastSeen = now
@@ -305,6 +320,8 @@ func (m *Manager) AcquireUpload(key string, total int64) (Status, error) {
 	return m.statusLocked(l, t), nil
 }
 
+// Only an explicit ticket can rejoin a reservation. A native Range retry
+// after the previous response ended gets a fresh place in FIFO order.
 func (m *Manager) AcquireDownload(key, transferID string, total int64) (Status, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -312,6 +329,9 @@ func (m *Manager) AcquireDownload(key, transferID string, total int64) (Status, 
 	m.tickLocked(now)
 	l := m.down
 	if t := l.byKey[key]; t != nil {
+		if t.transferID != transferID || t.inFlight != 0 {
+			return Status{}, ErrNotFound
+		}
 		t.lastActivity = now
 		if t.state == StateWaiting {
 			t.lastSeen = now
@@ -331,6 +351,23 @@ func (m *Manager) AcquireDownload(key, transferID string, total int64) (Status, 
 		m.log(fmt.Sprintf("queued download (#%d)", len(l.waiting)+len(l.active)))
 	}
 	return m.statusLocked(l, t), nil
+}
+
+func (m *Manager) WaitTime() time.Duration {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.wait
+}
+
+func (m *Manager) BeginDownload(id string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	t := m.down.active[id]
+	if t == nil || t.inFlight != 0 {
+		return false
+	}
+	t.inFlight = 1
+	return true
 }
 
 func (m *Manager) Status(ticketID string) (Status, error) {
@@ -354,7 +391,7 @@ func (m *Manager) Cancel(ticketID string) bool {
 	defer m.mu.Unlock()
 	m.tickLocked(m.now())
 	t := m.byID[ticketID]
-	if t == nil {
+	if t == nil || t.lane == LaneDownload && t.inFlight > 0 {
 		return false
 	}
 	m.removeTicketLocked(m.lane(t.lane), t)
@@ -419,15 +456,6 @@ func (m *Manager) UpdateUpload(key string, done int64) {
 	if t := m.up.active[key]; t != nil {
 		t.lastActivity = now
 		m.sample(t, now, done)
-	}
-}
-
-func (m *Manager) TouchDownload(key string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	now := m.now()
-	if t := m.down.active[key]; t != nil {
-		t.lastActivity = now
 	}
 }
 

@@ -101,6 +101,27 @@ docker exec transfer /transfer --dashboard-once       # one plain snapshot for s
 Use the same `--data` directory as the running container if you changed the
 default. `docker logs transfer` remains the place for full server logs.
 
+In rc.3, compare two snapshots from the same process. Byte counters include
+retries and count HTTP bodies before any proxy processing. Queue time sums
+the waits of promoted tickets. Write time covers upload file writes, and
+verification time includes reading and hashing completed parts. Heap is Go
+heap allocation; container usage also includes other memory and file cache.
+An interruption after the server finishes writing may only appear as a retry.
+
+### Download recovery (rc.3)
+
+On HTTPS or localhost, browsers with a save picker can retry up to five times
+while the tab stays open. Select the destination before entering the queue.
+The page resumes from the last successful write, validates the file ETag
+and byte range, and checks available part hashes before committing the file.
+Other browsers use their native downloader. Reloading closes the page session.
+
+Direct GETs remain supported. API clients that reserve a slot with
+`POST /api/downloads/{id}/queue` or receive `202` should poll
+`GET /api/queue/{ticketId}` until active and use
+`GET /api/downloads/{id}?ticket={ticketId}`. Each response releases its slot.
+Resume requests may need to queue again. Treat ticket URLs as private.
+
 | Variable | Default | Meaning |
 |---|---|---|
 | `PORT` | `8080` | Docker Compose host port; maps to container port `18080`. |

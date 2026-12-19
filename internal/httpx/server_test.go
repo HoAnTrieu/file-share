@@ -49,6 +49,7 @@ func newTestServerCaps(t *testing.T, up, down int) (*Server, string) {
 
 func TestRoundTrip(t *testing.T) {
 	srv, _ := newTestServer(t)
+	srv.tracker = status.New()
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
@@ -105,6 +106,33 @@ func TestRoundTrip(t *testing.T) {
 	got, _ := io.ReadAll(r.Body)
 	if !bytes.Equal(got, data) {
 		t.Fatal("checksum/content mismatch")
+	}
+	if _, err := srv.RunCleanup(); err != nil {
+		t.Fatal(err)
+	}
+	report, _ := json.Marshal(srv.tracker.Snapshot())
+	for _, want := range []string{`"UploadOriginal":5000`, `"UploadWire":5000`, `"DownloadWire":5000`, `"DownloadOriginal":5000`, `"VerifyNS":`, `"WriteNS":`, `"CleanupNS":`} {
+		if !bytes.Contains(report, []byte(want)) {
+			t.Errorf("missing %s", want)
+		}
+	}
+}
+
+func TestCancelledUploadCannotRejoinWithOldTicket(t *testing.T) {
+	srv, _ := newTestServerCaps(t, 1, 1)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	_, out := postUpload(t, ts, "cancel.bin")
+	id := out["uploadId"].(string)
+	old := out["queue"].(map[string]any)["ticketId"].(string)
+	srv.q.Cancel(old)
+	req := httptest.NewRequest("PUT", "/api/uploads/"+id+"/parts/1", strings.NewReader("helloworld"))
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.Header.Set("X-Upload-Ticket", old)
+	w := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(w, req)
+	if w.Code != 409 || srv.q.Counts().UploadActive != 0 || srv.st.ReceivedBytes(id) != 0 {
+		t.Fatalf("stale PUT: %d %+v", w.Code, srv.q.Counts())
 	}
 }
 
@@ -1041,6 +1069,21 @@ func TestUploadQueueFull503(t *testing.T) {
 	}
 }
 
+type heldResponse struct {
+	*httptest.ResponseRecorder
+	entered, resume chan struct{}
+}
+
+func (h *heldResponse) Write(p []byte) (int, error) {
+	select {
+	case <-h.entered:
+	default:
+		close(h.entered)
+		<-h.resume
+	}
+	return h.ResponseRecorder.Write(p)
+}
+
 func TestDownloadQueueWaits(t *testing.T) {
 	srv, _ := newTestServerCaps(t, 1, 1)
 	ts := httptest.NewServer(srv.Handler())
@@ -1064,18 +1107,19 @@ func TestDownloadQueueWaits(t *testing.T) {
 	}
 	resp.Body.Close()
 
-	req1, _ := http.NewRequest("GET", ts.URL+"/api/downloads/"+uid, nil)
-	req1.Header.Set("User-Agent", "client-one")
-	req1.Header.Set("Range", "bytes=0-1")
+	url := ts.URL + "/api/downloads/" + uid
+	req1, _ := http.NewRequest("POST", url+"/queue", nil)
 	resp1, err := http.DefaultClient.Do(req1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	io.Copy(io.Discard, resp1.Body)
+	var a struct{ TicketID string }
+	if err := json.NewDecoder(resp1.Body).Decode(&a); err != nil {
+		t.Fatal(err)
+	}
 	resp1.Body.Close()
 
 	req2, _ := http.NewRequest("GET", ts.URL+"/api/downloads/"+uid, nil)
-	req2.Header.Set("User-Agent", "client-two")
 	resp2, err := http.DefaultClient.Do(req2)
 	if err != nil {
 		t.Fatal(err)
@@ -1085,6 +1129,44 @@ func TestDownloadQueueWaits(t *testing.T) {
 	resp2.Body.Close()
 	if resp2.StatusCode != 202 || q["state"] != "waiting" || int(q["position"].(float64)) != 2 {
 		t.Fatalf("second download: status=%d queue=%+v", resp2.StatusCode, q)
+	}
+	if !srv.q.Cancel(q["ticketId"].(string)) || srv.q.Counts().DownloadActive != 1 {
+		t.Fatal("cancel B affected A")
+	}
+	req, _ = http.NewRequest("GET", url+"?ticket="+a.TicketID, nil)
+	req.Header.Set("Range", "bytes=5-")
+	req.Header.Set("If-Range", fmt.Sprintf(`"%x"`, sha256.Sum256([]byte("helloworld"))))
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	body, _ := io.ReadAll(res.Body)
+	if res.StatusCode != 206 || string(body) != "world" || srv.q.Counts().DownloadActive != 0 {
+		t.Fatalf("resume %d %q %+v", res.StatusCode, body, srv.q.Counts())
+	}
+	// Block a real handler inside Write. Both direct clients use the same
+	// address, user agent and file, with no pre-reservation.
+	h := srv.Handler()
+	first := &heldResponse{httptest.NewRecorder(), make(chan struct{}), make(chan struct{})}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.ServeHTTP(first, httptest.NewRequest("GET", url, nil))
+	}()
+	defer func() { close(first.resume); <-done }()
+	select {
+	case <-first.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("first download never started")
+	}
+	for i := 0; i < 2; i++ {
+		second := httptest.NewRecorder()
+		h.ServeHTTP(second, httptest.NewRequest("GET", url, nil))
+		var wait struct{ TicketID string }
+		if second.Code != 202 || json.Unmarshal(second.Body.Bytes(), &wait) != nil || !srv.q.Cancel(wait.TicketID) {
+			t.Fatalf("concurrent GET %d: %d %s", i, second.Code, second.Body)
+		}
 	}
 }
 
@@ -1123,9 +1205,14 @@ func TestFullDownloadReleasesSlot(t *testing.T) {
 	if resp1.StatusCode != 200 || !bytes.Equal(body1, data) {
 		t.Fatalf("first download: status=%d body=%q", resp1.StatusCode, body1)
 	}
+	if resp1.Header.Get("ETag") != fmt.Sprintf(`"%x"`, sha256.Sum256(data)) {
+		t.Error("missing strong identity validator")
+	}
 
 	req2, _ := http.NewRequest("GET", ts.URL+"/api/downloads/"+uid, nil)
 	req2.Header.Set("User-Agent", "client-two")
+	req2.Header.Set("Range", "bytes=5-")
+	req2.Header.Set("If-Range", `"old"`)
 	resp2, err := http.DefaultClient.Do(req2)
 	if err != nil {
 		t.Fatal(err)

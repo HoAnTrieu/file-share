@@ -95,7 +95,7 @@ leaveConfirm.addEventListener("click", (e) => {
 });
 
 async function load() {
-  const r = await fetch(`/api/downloads/${id}/info`);
+  const r = await fetch(`/api/downloads/${id}/info?verify=1`, {cache:"no-store"});
   if (!r.ok) {
     const e = await r.json().catch(()=>({}));
     const code = e.error && e.error.code;
@@ -220,13 +220,110 @@ async function acquireDownload() {
   return st;
 }
 
+function ticketURL(url) {
+  return activeQueueTicket ? `${url}?ticket=${encodeURIComponent(activeQueueTicket)}` : url;
+}
+
+// Retain one logical part across stream boundaries and reconnects.
+function partVerifier(info) {
+  if (!info.partHashes?.length || !crypto.subtle) return async () => {};
+  const buf = new Uint8Array(info.chunkSize);
+  let index = 0, used = 0;
+  return async bytes => {
+    while (bytes.length) {
+      const size = Math.min(buf.length, info.size - index * buf.length);
+      const n = Math.min(bytes.length, size - used);
+      if (n <= 0) throw new Error("INVALID PART SIZE");
+      buf.set(bytes.subarray(0,n), used);
+      bytes = bytes.subarray(n);
+      used += n;
+      if (used === size) {
+        if (info.partHashes[index]) {
+          const digest = await crypto.subtle.digest("SHA-256", buf.subarray(0,size));
+          const hex = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2,"0")).join("");
+          if (hex !== info.partHashes[index]) throw new Error("CHECKSUM MISMATCH");
+        }
+        index++;
+        used = 0;
+      }
+    }
+  };
+}
+
+async function streamDownload(url, info, writable) {
+  let received = 0, retries = 0, waits = 0;
+  const start = Date.now();
+  const verify = partVerifier(info);
+  $("dlProgress").style.display = "block";
+  while (received < info.size) {
+    const headers = {};
+    if (received) {
+      if (!info.etag) throw new Error("CANNOT VERIFY RESUME");
+      headers.Range = `bytes=${received}-`;
+      headers["If-Range"] = info.etag;
+    }
+    if (retries) headers["X-Transfer-Retry"] = "1";
+    const controller = new AbortController();
+    async function network(operation) {
+      const timer = setTimeout(() => controller.abort(), 45000);
+      try { return await operation(); }
+      catch { return null; }
+      finally { clearTimeout(timer); }
+    }
+    try {
+      const res = await network(() => fetch(ticketURL(url), {headers,signal:controller.signal,cache:"no-store"}));
+      if (res?.status === 202) {
+        const q = await network(() => res.json());
+        if (!q?.ticketId || ++waits > 5) throw new Error("QUEUE UNAVAILABLE");
+        await waitForDownload(q.ticketId);
+        continue;
+      }
+      if (res && res.status < 500 && res.status !== 409) {
+        const expected = `bytes ${received}-${info.size-1}/${info.size}`;
+        if (res.status !== (received ? 206 : 200) || !res.body ||
+            (received && res.headers.get("Content-Range") !== expected) ||
+            (info.etag && res.headers.get("ETag") !== info.etag) ||
+            (res.headers.has("Content-Length") && !res.headers.has("Content-Encoding") &&
+             Number(res.headers.get("Content-Length")) !== info.size-received)) {
+          throw new Error(`INVALID DOWNLOAD RESPONSE (${res.status})`);
+        }
+        const reader = res.body.getReader();
+        while (true) {
+          const chunk = await network(() => reader.read());
+          if (!chunk || chunk.done) {
+            if (chunk?.done && received === info.size) return;
+            if (received === info.size) throw new Error("INCOMPLETE RESPONSE");
+            break;
+          }
+          const value = chunk.value;
+          if (received + value.length > info.size) throw new Error("INVALID FILE SIZE");
+          await verify(value);
+          await writable.write(value);
+          received += value.length;
+          const pct = Math.round(received / info.size * 100);
+          $("dlBar").style.width = pct + "%";
+          $("dlProgressBar").setAttribute("aria-valuenow", String(pct));
+          const speed = received / Math.max(0.001, (Date.now() - start) / 1000);
+          $("dlMeta").textContent = `${formatBytes(received)}/${formatBytes(info.size)} · ${formatBytes(speed)}/s`;
+        }
+      }
+    } finally { controller.abort(); }
+    if (retries >= 5) throw new Error("CONNECTION LOST");
+    $("dlMeta").textContent = `RECONNECTING ${retries+1}/5 · ${formatBytes(received)} saved temporarily`;
+    await new Promise(resolve => setTimeout(resolve, 500 * 2 ** retries++));
+  }
+}
+
 async function downloadFile(info) {
   const btn = $("dlBtn");
   btn.disabled = true;
   setDownloadState("downloading");
   const url = `/api/downloads/${id}`;
 
+  let handle;
   try {
+    // Open the picker while the click still grants transient user activation.
+    if (window.showSaveFilePicker) handle = await window.showSaveFilePicker({suggestedName:info.name});
     const queued = await acquireDownload();
     if (!queued) {
       activeQueueTicket = null;
@@ -237,7 +334,7 @@ async function downloadFile(info) {
   } catch (e) {
     activeQueueTicket = null;
     setDownloadState("idle");
-    if (e && e.message === "cancelled") { btn.disabled = false; return; }
+    if (e?.name === "AbortError" || e?.message === "cancelled") { btn.disabled = false; return; }
     if (e && e.message === "queue ticket expired") {
       toast("QUEUE TICKET EXPIRED - CLICK DOWNLOAD TO REJOIN");
     } else {
@@ -250,37 +347,11 @@ async function downloadFile(info) {
   // Stream to disk where the File System Access API exists (Chrome/Edge on
   // localhost or HTTPS). Keeps RAM flat for multi-GB files and gives real
   // progress. Other browsers fall back to their native downloader below.
-  try {
-    if (window.showSaveFilePicker) {
+  if (handle) {
       let writable = null;
       try {
-        const handle = await window.showSaveFilePicker({ suggestedName: info.name });
         writable = await handle.createWritable();
-        let res = await fetch(url);
-        if (res.status === 202) {
-          const q = await res.json().catch(()=>({}));
-          if (q.ticketId) {
-            await waitForDownload(q.ticketId);
-            res = await fetch(url);
-          }
-        }
-        if (!res.ok || !res.body) throw new Error("download failed");
-        $("dlProgress").style.display = "block";
-        const reader = res.body.getReader();
-        let received = 0;
-        const start = Date.now();
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          await writable.write(value);
-          received += value.length;
-          const pct = Math.min(100, Math.round(received / info.size * 100));
-          $("dlBar").style.width = pct + "%";
-          $("dlProgressBar").setAttribute("aria-valuenow", String(pct));
-          const speed = received / Math.max(0.001, (Date.now() - start) / 1000);
-          $("dlMeta").textContent = `${formatBytes(received)}/${formatBytes(info.size)} · ${formatBytes(speed)}/s`;
-        }
-        if (received !== info.size) throw new Error("incomplete download");
+        await streamDownload(url,info,writable);
         await writable.close();
         writable = null;
         toast("SAVED");
@@ -290,25 +361,19 @@ async function downloadFile(info) {
         setDownloadState("done");
         return;
       } catch (e) {
+        if (activeQueueTicket) fetch(`/api/queue/${encodeURIComponent(activeQueueTicket)}`,{method:"DELETE"}).catch(()=>{});
         if (writable) await writable.abort().catch(()=>{});
         $("dlProgress").style.display = "none";
         activeQueueTicket = null;
         setDownloadState("idle");
         btn.disabled = false;
-        toast(e && e.name === "AbortError" ? "DOWNLOAD CANCELLED" : "DOWNLOAD FAILED - TRY AGAIN");
+        toast(e?.message === "cancelled" ? "DOWNLOAD CANCELLED" : (e.message || "DOWNLOAD FAILED") + " - TRY AGAIN");
         return;
       }
-    }
-  } catch (e) {
-    activeQueueTicket = null;
-    setDownloadState("idle");
-    btn.disabled = false;
-    toast("DOWNLOAD FAILED - TRY AGAIN");
-    return;
   }
 
   const a = document.createElement("a");
-  a.href = url;
+  a.href = ticketURL(url);
   a.download = info.name;
   document.body.appendChild(a);
   a.click();
@@ -317,7 +382,7 @@ async function downloadFile(info) {
   setTimeout(() => {
     btn.disabled = false;
     activeQueueTicket = null;
-    setDownloadState("done");
+    setDownloadState("idle");
   }, 3000);
 }
 

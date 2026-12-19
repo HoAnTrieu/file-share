@@ -1,6 +1,6 @@
 # TRANSFER.EXE — Lộ trình và nhật ký điều tra
 
-**Cập nhật:** 18/12/2026 23:14 (UTC+7) · **Giai đoạn:** đã hoàn tất vòng điều tra cục bộ đầu tiên trên `2.0.0-rc.2`.
+**Cập nhật:** 20/12/2026 · **Giai đoạn:** triển khai `2.0.0-rc.3` trên nhánh riêng, mốc rc.2 cục bộ `291e24f`.
 
 **Ưu tiên:** sửa nhận diện lượt tải trùng và khả năng tải tiếp. Đã tái hiện hai vấn đề độc lập trên `rc.2`; chưa biết nguyên nhân kết nối ngoài mạng bị ngắt.
 
@@ -8,7 +8,7 @@
 
 **Mục tiêu:** xác định vì sao tải xuống bị đứt giữa chừng và tốc độ thay đổi sau nhiều ngày chạy; sau đó đánh giá nén cho mọi loại tệp.
 
-**Phạm vi hiện tại:** tái hiện trên bản phát hành `2.0.0-rc.2` trong môi trường cách ly. Chưa thay đổi mã ứng dụng, dữ liệu CasaOS, cấu hình tunnel hoặc image trên Docker Hub. Các bản dưới đây là mốc dự kiến.
+**Phạm vi hiện tại:** sửa mã và kiểm thử cục bộ; giữ nguyên CasaOS, tunnel và các image đã phát hành.
 
 **Kiến trúc kiểm tra:** Chromium → proxy thử nghiệm trên loopback → container Go/SQLite. Đối chiếu phía trình duyệt với `/api/queue/status`, phản hồi HTTP và SHA-256. Máy ngoài mạng và Cloudflare Tunnel thật là phép kiểm tra riêng.
 
@@ -37,13 +37,17 @@ Tệp, thời điểm và trạng thái cài đặt thay đổi giữa các lầ
 - [x] Kiểm tra ngắn hạn việc tích lũy tài nguyên và ảnh hưởng của giới hạn RAM. Thử 24–120 giờ thuộc giai đoạn 4.
 - [x] Tổng hợp nguyên nhân đã tái hiện, giả thuyết còn mở và đề xuất ưu tiên.
 
-### 2. `2.0.0-rc.3` — độ ổn định và chẩn đoán (đề xuất)
+### 2. `2.0.0-rc.3` — độ ổn định và chẩn đoán
 
-- [ ] `web/app_download.js`, `internal/httpx/server.go`: kiểm thử đứt giữa phần và ở biên phần; tải tiếp từ byte đã ghi. Xác thực phiên bản tệp, `206` và phạm vi trước khi nối. Với `200`, `202` hoặc `416`, không nối dữ liệu chưa xác minh. Giữ phương thức tải gốc của trình duyệt.
-- [ ] `internal/queue/queue.go`, `internal/httpx/server.go`, `web/app_download.js`: kiểm thử hai lượt tải độc lập trùng IP, `User-Agent` và tệp. Phân biệt phiên tải với yêu cầu nối tiếp của cùng phiên; hủy B không được giải phóng lượt của A. Giữ tương thích tải trực tiếp.
-- [ ] `web/app.js`: kiểm thử hủy và thử lại; ngắt request upload cũ, tránh để lượt cũ ảnh hưởng lượt mới.
-- [ ] `internal/status`, `internal/dashboard`: phân biệt byte gốc, byte truyền, thời gian chờ, ghi đĩa, xác minh và số lần thử lại. Theo dõi RAM, goroutine, SQLite/WAL và thời gian dọn dẹp. Không ghi URL chia sẻ, tên tệp cá nhân, token hoặc cookie.
-- [ ] Kiểm thử mất mạng và tải lại trên Chromium, đối chiếu SHA-256, chạy `go test ./...`, `go test -race ./...`, `go vet ./...` và kiểm tra Linux trong giới hạn RAM 256 MiB.
+- [x] Chromium/OPFS: ngắt tại byte 4.194.304 và 4.206.649, tải tiếp từ byte đã ghi, xác minh `ETag`, `206`, `Content-Range`, SHA-256 từng phần khi có. `202` xếp hàng lại; `200` khi nối, `416`, sai phạm vi, sai nội dung hoặc đổi ETag đều hủy ghi. Giữ tải gốc cho trình duyệt thiếu trình chọn tệp.
+- [x] Kiểm thử Go: cùng IP, User-Agent và tệp, B nhận `202` khi A giữ vé; hủy B giữ nguyên A. GET dùng `?ticket=` để nhận chỗ; GET trực tiếp được cấp vé mới. Mỗi phản hồi kể cả Range trả chỗ ngay; tải tiếp sau ngắt có thể phải chờ lại theo FIFO. `If-Range` sai trả toàn tệp.
+- [x] `web/app.js`: cả ba PUT đang chờ đều nhận tín hiệu hủy; tải lại cùng tệp hoàn thành. PUT gửi vé đã hủy nhận `409`, không giữ chỗ hoặc ghi phần mới.
+- [x] `internal/status`, `internal/dashboard`: bộ đếm cộng dồn theo tiến trình, không thêm thông tin nhận dạng vào số đo. Ghi số byte nội dung HTTP tại ứng dụng, thời gian chờ của vé được đôn lên, thời gian gọi ghi tệp, đọc/xác minh, dọn dẹp, retry do client báo và lỗi truyền xuống thấy tại server. Heap Go, goroutine, SQLite/WAL đọc khi xem dashboard.
+- [x] Chromium, đối chiếu SHA-256, `go test -count=1 ./...`, `go test -race -count=1 ./...`, `go vet ./...` đạt trên Windows. Linux: biên dịch/vet SQLite từng bị dừng với giới hạn 256 MiB. Kiểm thử và vet đạt ở 1 GiB; chạy lại `go test -count=1 -p 1 ./...` với cache build, `GOMAXPROCS=2`, `GOMEMLIMIT=150MiB`, container 256 MiB đạt. Giữ nguyên cấu hình RAM ứng dụng.
+
+**Kết quả 20/12:** proxy ngắt tại 5 MiB; Chromium yêu cầu `bytes=4194304-`, lưu đủ 9.437.201 byte và khớp SHA-256. Máy chủ có thể ghi xong trước khi proxy ngắt, nên số lỗi trên dashboard có thể bằng 0 dù client phải thử lại. Giới hạn 5 lần thử lại trong cùng tab; không khôi phục sau đóng trang. Tệp cũ thiếu ETag vẫn tải bình thường nhưng không tự nối khi đã ghi dở. Hạn mức tải nếu được đặt vẫn tính theo từng GET dữ liệu.
+
+Hai bài kiểm thử hàng đợi ban đầu phụ thuộc vào độ trễ giả lập: lượt đầu xong trước khi cả hai lượt sau cùng chờ. Đã giữ vé đầu đến khi quan sát đúng hạng 2/3; cả hai bài đạt và cả 6 tệp khớp SHA-256. Tên dài đạt ở 320/360/390/768 px, gzip và tải gốc đạt. Ba container 256 MiB đều healthy, không OOM tại thời điểm đo.
 
 ### 3. `2.0.0-rc.4` — nén mọi định dạng (đề xuất)
 
