@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -70,7 +71,19 @@ func Serve(dataDir string, tracker *status.Tracker) (func(), error) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /snapshot", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(tracker.Snapshot())
+		s := tracker.Snapshot()
+		var mem runtime.MemStats
+		runtime.ReadMemStats(&mem)
+		s.HeapBytes = mem.HeapAlloc
+		s.Goroutines = runtime.NumGoroutine()
+		db := filepath.Join(dataDir, "meta.sqlite")
+		if f, err := os.Stat(db); err == nil {
+			s.DBBytes = f.Size()
+		}
+		if f, err := os.Stat(db + "-wal"); err == nil {
+			s.WALBytes = f.Size()
+		}
+		_ = json.NewEncoder(w).Encode(s)
 	})
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 3 * time.Second}
 	go func() { _ = srv.Serve(listener) }()
@@ -141,6 +154,10 @@ func Render(s status.Snapshot, color bool) string {
 	fmt.Fprintf(&out, "UP   active %d  waiting %d     DOWN active %d  waiting %d\n",
 		s.UploadActive, s.UploadWaiting, s.DownloadActive, s.DownloadWaiting)
 	fmt.Fprintf(&out, "UPLOAD   %s\nDOWNLOAD %s\n", progress(s.UploadName, s.UploadProgress), progress(s.DownloadName, s.DownloadProgress))
+	m := s.Metrics
+	fmt.Fprintf(&out, "UPTIME %s  heap %d KiB  goroutines %d  SQLite/WAL %d/%d KiB\n", time.Duration(s.UptimeSec)*time.Second, s.HeapBytes/1024, s.Goroutines, s.DBBytes/1024, s.WALBytes/1024)
+	fmt.Fprintf(&out, "BYTES original/wire  UP %d/%d  DOWN %d/%d  retries %d  interrupted %d\n", m.UploadOriginal, m.UploadWire, m.DownloadOriginal, m.DownloadWire, m.Retries, m.Interrupted)
+	fmt.Fprintf(&out, "TOTAL ms  queue %d  write %d  verify %d  cleanup %d (%d runs)\n", m.QueueNS/1e6, m.WriteNS/1e6, m.VerifyNS/1e6, m.CleanupNS/1e6, m.Cleanups)
 	if len(s.URLs) > 0 {
 		fmt.Fprintf(&out, "OPEN     %s\n", safe(s.URLs[0], 160))
 	}

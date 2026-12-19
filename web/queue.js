@@ -44,19 +44,21 @@
         const r = await fetch(`/api/queue/${encodeURIComponent(ticketId)}`, { cache: "no-store" });
         if (r.status === 410) {
           const j = await r.json().catch(() => ({}));
+          if (stopped) return;
           stopped = true;
           if (handlers.onExpired) handlers.onExpired(j);
           return;
         }
         if (!r.ok) throw new Error("poll failed");
         const st = await r.json();
+        if (stopped) return;
         if (handlers.onStatus) handlers.onStatus(st);
         if (st.state === "active") {
           stopped = true;
           return;
         }
       } catch (e) {
-        if (handlers.onError) handlers.onError(e);
+        if (!stopped && handlers.onError) handlers.onError(e);
       }
       if (!stopped) timer = setTimeout(tick, 2500);
     }

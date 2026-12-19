@@ -177,10 +177,10 @@ func TestDownloadLeaseAndRangeReuse(t *testing.T) {
 	if a.State != string(StateActive) {
 		t.Fatal("download not active")
 	}
-	m.AddDownloadBytes("client|file", 100)
+	m.AddDownloadBytes(a.TicketID, 100)
 
 	clock.add(10 * time.Second)
-	b, _ := m.AcquireDownload("client|file", "file", 1000)
+	b, _ := m.AcquireDownload(a.TicketID, "file", 1000)
 	if b.TicketID != a.TicketID || b.State != string(StateActive) {
 		t.Fatalf("range request should reuse ticket: %+v vs %+v", a, b)
 	}
@@ -199,6 +199,9 @@ func TestDownloadLeaseAndRangeReuse(t *testing.T) {
 	clock.add(11 * time.Second)
 	m.Tick(clock.now())
 	sc, _ := m.Status(c.TicketID)
+	if m.WaitTime() != 31*time.Second {
+		t.Fatalf("queue wait: %v", m.WaitTime())
+	}
 	if sc.State != string(StateActive) {
 		t.Fatalf("queued download should be promoted: %+v", sc)
 	}
@@ -210,12 +213,19 @@ func TestDownloadLeaseAndRangeReuse(t *testing.T) {
 
 func TestReleaseDownloadImmediately(t *testing.T) {
 	m, _, _ := newTest(t, 1, 1)
-	m.AcquireDownload("a|f", "f", 100)
+	a, _ := m.AcquireDownload("", "f", 100)
 	b, _ := m.AcquireDownload("b|g", "g", 100)
 	if b.State != string(StateWaiting) {
 		t.Fatal("second download should wait")
 	}
-	m.ReleaseDownload("a|f")
+	if !m.BeginDownload(a.TicketID) {
+		t.Fatal("claim")
+	}
+	if m.BeginDownload(a.TicketID) || m.Cancel(a.TicketID) {
+		t.Fatal("stream stolen")
+	}
+	m.ReleaseDownload(a.TicketID)
+	m.ReleaseDownload(a.TicketID)
 	sb, _ := m.Status(b.TicketID)
 	if sb.State != string(StateActive) {
 		t.Fatalf("second download not promoted: %+v", sb)

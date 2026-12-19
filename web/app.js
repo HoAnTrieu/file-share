@@ -29,7 +29,7 @@ drawRain();
 // State
 let selectedFile = null;
 let currentUpload = null; // {uploadId, chunkSize, totalParts}
-let cancelled = false;
+let activeUpload = null;
 let expiryDays = 7;
 let currentQueueTicket = null;
 let queueCtl = null;
@@ -60,10 +60,12 @@ drop.addEventListener("drop", ev => {
 fileInput.addEventListener("change", () => { if (fileInput.files[0]) selectFile(fileInput.files[0]); });
 
 function selectFile(f) {
+  if (activeUpload) return;
   if (f.size > 10*1024*1024*1024) { toast("FILE TOO LARGE (>10 GB)"); return; }
   selectedFile = f;
   $("filePanel").style.display = "block";
   $("fileName").textContent = f.name;
+  $("fileName").title = f.name;
   $("fileMeta").textContent = `${formatBytes(f.size)} · ready`;
   $("fileBar").style.width = "0%";
   $("filePct").textContent = "0%";
@@ -179,10 +181,12 @@ function ensureUploadSlot(queue) {
 }
 
 async function startUpload() {
+  if (activeUpload || !selectedFile) return;
+  const controller = activeUpload = new AbortController();
   try {
-    await startUploadInner();
+    await startUploadInner(controller.signal);
   } catch (e) {
-    if (e && e.message === "cancelled") return;
+    if (controller.signal.aborted) { toast("CANCELLED"); return; }
     if (e && e.message === "queue ticket expired") {
       toast("QUEUE TICKET EXPIRED - TRY AGAIN");
       reset();
@@ -190,15 +194,22 @@ async function startUpload() {
     }
     console.error("upload failed", e);
     toast("UPLOAD FAILED - CHECK CONNECTION");
-    cancelled = true;
-    $("uploadBtn").disabled = !selectedFile;
-    $("cancelBtn").style.display = "none";
+  } finally {
+    controller.abort();
+    if (currentQueueTicket) {
+      const ticket = currentQueueTicket;
+      currentQueueTicket = null;
+      const cleanup = new AbortController();
+      const timer = setTimeout(() => cleanup.abort(), 5000);
+      await fetch(`/api/queue/${encodeURIComponent(ticket)}`, {method:"DELETE",signal:cleanup.signal}).catch(()=>{});
+      clearTimeout(timer);
+    }
+    activeUpload = null;
+    if ($("shareCard").style.display !== "block") reset();
   }
 }
 
-async function startUploadInner() {
-  if (!selectedFile) return;
-  cancelled = false;
+async function startUploadInner(signal) {
   $("uploadBtn").disabled = true;
   $("cancelBtn").style.display = "inline-block";
   const f = selectedFile;
@@ -211,7 +222,7 @@ async function startUploadInner() {
     try {
       const p = JSON.parse(raw);
       if (p.name === f.name && p.size === f.size && p.lastModified === f.lastModified && p.type === f.type) {
-        const sr = await fetch(`/api/uploads/${p.uploadId}`);
+        const sr = await fetch(`/api/uploads/${p.uploadId}`,{signal});
         if (sr.ok) {
           const s = await sr.json();
           if (s.status === "uploading") {
@@ -224,7 +235,7 @@ async function startUploadInner() {
     } catch (e) {}
   }
   if (!uploadId) {
-    let res = await fetch("/api/uploads", {method:"POST", headers:{"Content-Type":"application/json"},
+    let res = await fetch("/api/uploads", {method:"POST", signal, headers:{"Content-Type":"application/json"},
       body: JSON.stringify({name: f.name, size: f.size, mime: f.type || "application/octet-stream", expiryDays})});
     if (!res.ok) {
       const e = await res.json().catch(()=>({}));
@@ -235,9 +246,6 @@ async function startUploadInner() {
     const info = await res.json();
     uploadId = info.uploadId; chunkSize = info.chunkSize; totalParts = info.totalParts; queue = info.queue || null;
     compression = info.compression || null;
-  } else {
-    const sr = await fetch(`/api/uploads/${uploadId}`);
-    if (sr.ok) { const s = await sr.json(); totalParts = s.totalParts; queue = s.queue || queue; compression = s.compression || compression; chunkSize = s.chunkSize || chunkSize; }
   }
   currentUpload = { uploadId, chunkSize, totalParts, file: f, compression };
   currentQueueTicket = queue && queue.ticketId ? queue.ticketId : null;
@@ -248,7 +256,7 @@ async function startUploadInner() {
   } else {
     $("cancelBtn").style.display = "inline-block";
   }
-  await uploadAll();
+  await uploadAll(signal);
 }
 
 // Compression negotiation (see OPTIMIZATION_AND_BUGS.md §A).
@@ -293,10 +301,10 @@ async function gzipPart(rawBuf) {
   return gz;
 }
 
-async function uploadAll() {
+async function uploadAll(signal) {
   const u = currentUpload; const f = u.file;
   // get received parts
-  let statusRes = await fetch(`/api/uploads/${u.uploadId}`);
+  let statusRes = await fetch(`/api/uploads/${u.uploadId}?peek=1`,{signal});
   let status = {};
   if (statusRes.ok) status = await statusRes.json().catch(()=>({}));
   const received = status.receivedParts || [];
@@ -336,39 +344,40 @@ async function uploadAll() {
   let doneCount = received.length;
   const startTime = Date.now();
   async function worker() {
-    while (idx < parts.length && !cancelled) {
+    while (idx < parts.length && !signal.aborted) {
       const p = parts[idx++];
       const blob = f.slice(p.start, p.end);
-      let rawBuf;
-      try { rawBuf = await blob.arrayBuffer(); }
-      catch (e) { cancelled = true; throw e; }
+      const rawBuf = await blob.arrayBuffer();
+      if (signal.aborted) return;
       // No client-side SHA-256: crypto.subtle is unavailable on plain LAN HTTP
       // (non-secure context). The server hashes every part itself.
       let body = rawBuf;
       const headers = {"Content-Type":"application/octet-stream"};
-      try {
-        if (encoding === "gzip") {
-          body = await gzipPart(rawBuf);
-          // Explicit marker instead of Content-Encoding, which proxies rewrite.
-          headers["X-Part-Encoding"] = "gzip";
-        }
-      } catch (e) { cancelled = true; throw e; }
-      let ok = false;
-      for (let attempt = 0; attempt < 5 && !ok && !cancelled; attempt++) {
-        try {
-          const r = await fetch(`/api/uploads/${u.uploadId}/parts/${p.n}`, {
-            method: "PUT", headers, body
-          });
-          if (r.status === 202) {
-            const info = await r.json().catch(()=>({}));
-            if (info.queue) await ensureUploadSlot(info.queue);
-            continue;
-          }
-          if (r.ok || r.status === 204) { ok = true; }
-          else { await new Promise(res=>setTimeout(res, 500*Math.pow(2,attempt))); }
-        } catch (e) { await new Promise(res=>setTimeout(res, 500*Math.pow(2,attempt))); }
+      if (encoding === "gzip") {
+        body = await gzipPart(rawBuf);
+        headers["X-Part-Encoding"] = "gzip";
       }
-      if (!ok) { toast("PART " + p.n + " FAILED"); cancelled = true; return; }
+      let ok = false;
+      for (let attempt = 0; attempt < 5 && !ok && !signal.aborted; attempt++) {
+        if (currentQueueTicket) headers["X-Upload-Ticket"] = currentQueueTicket;
+        if (attempt) headers["X-Transfer-Retry"] = "1";
+        let r;
+        try {
+          r = await fetch(`/api/uploads/${u.uploadId}/parts/${p.n}`, {
+            method: "PUT", headers, body, signal
+          });
+        } catch (e) { if (signal.aborted) return; }
+        if (r?.status === 202) {
+          const info = await r.json();
+          if (!signal.aborted && info.queue) await ensureUploadSlot(info.queue);
+          continue;
+        }
+        if (r?.status === 409) throw new Error("upload conflict or expired ticket");
+        ok = r?.ok;
+        if (!ok && attempt < 4) await new Promise(res=>setTimeout(res, 500*2**attempt));
+      }
+      if (signal.aborted) return;
+      if (!ok) throw new Error("PART " + p.n + " FAILED");
       uploadedBytes += (p.end - p.start);
       doneCount++;
       const pct = Math.min(100, Math.round((doneCount / total) * 100));
@@ -384,10 +393,10 @@ async function uploadAll() {
     }
   }
   await Promise.all(Array.from({length: concurrency}, () => worker()));
-  if (cancelled) { toast("CANCELLED"); $("uploadBtn").disabled = false; $("cancelBtn").style.display="none"; return; }
+  if (signal.aborted) return;
   // complete
-  const cres = await fetch(`/api/uploads/${u.uploadId}/complete`, {method:"POST"});
-  if (!cres.ok) { const e = await cres.json().catch(()=>({})); toast((e.error&&e.error.message)||"COMPLETE FAILED"); $("uploadBtn").disabled=false; $("cancelBtn").style.display="none"; return; }
+  const cres = await fetch(`/api/uploads/${u.uploadId}/complete`, {method:"POST",signal,headers:{"X-Upload-Ticket":currentQueueTicket || ""}});
+  if (cres.status !== 200) { const e = await cres.json().catch(()=>({})); toast((e.error&&e.error.message)||"COMPLETE FAILED"); return; }
   const cinfo = await cres.json();
   currentQueueTicket = null;
   hideQueuePanel();
@@ -473,27 +482,18 @@ function setProgressTitle(pct) {
 window.setProgressTitle = setProgressTitle;
 
 $("uploadBtn").addEventListener("click", startUpload);
-$("cancelBtn").addEventListener("click", () => {
-  cancelled = true;
-  if (currentQueueTicket) {
-    fetch(`/api/queue/${encodeURIComponent(currentQueueTicket)}`, {method:"DELETE"}).catch(()=>{});
-    currentQueueTicket = null;
-  }
-  hideQueuePanel();
-});
-
-$("queueCancel").addEventListener("click", () => {
-  cancelled = true;
-  if (queueCtl) queueCtl.cancel();
+function cancelUpload() {
+  activeUpload?.abort();
+  if (queueCtl) queueCtl.stop();
   queueCtl = null;
   if (queueWaitReject) queueWaitReject(new Error("cancelled"));
   queueWaitReject = null;
-  currentQueueTicket = null;
   hideQueuePanel();
-  $("uploadBtn").disabled = !selectedFile;
   $("cancelBtn").style.display = "none";
   toast("CANCELLED");
-});
+}
+$("cancelBtn").addEventListener("click", cancelUpload);
+$("queueCancel").addEventListener("click", cancelUpload);
 
 if (window.QueueUI) QueueUI.startLaneStatus($("laneStatus"));
 
@@ -503,7 +503,7 @@ if (window.QueueUI) QueueUI.startLaneStatus($("laneStatus"));
   if (!raw) return;
   try {
     const p = JSON.parse(raw);
-    const r = await fetch(`/api/uploads/${p.uploadId}`);
+    const r = await fetch(`/api/uploads/${p.uploadId}?peek=1`);
     if (!r.ok) { localStorage.removeItem("pendingUpload"); return; }
     const s = await r.json();
     if (s.status === "ready") { localStorage.removeItem("pendingUpload"); return; }

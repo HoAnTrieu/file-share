@@ -362,6 +362,17 @@ func (s *Store) GetPart(uploadID string, partNo int) (*Part, error) {
 	return scanPart(row.Scan)
 }
 
+// PartEncoding returns "" until the first part is published. Parts can arrive
+// out of order; use the index instead of loading every part on each PUT.
+func (s *Store) PartEncoding(uploadID string) (string, error) {
+	var encoding string
+	err := s.db.QueryRow(`SELECT encoding FROM parts WHERE upload_id=? ORDER BY part_no LIMIT 1`, uploadID).Scan(&encoding)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return encoding, err
+}
+
 func (s *Store) ListParts(uploadID string) ([]Part, error) {
 	rows, err := s.db.Query(`SELECT `+partColumns+` FROM parts WHERE upload_id=? ORDER BY part_no`, uploadID)
 	if err != nil {
@@ -537,6 +548,10 @@ func (s *Store) cleanupOrphans(now time.Time, res *CleanupResult) {
 		}
 		full := filepath.Join(blobRoot, name)
 		if !knownUploads[name] {
+			// The upload may have been created after the initial query.
+			if _, err := s.GetUpload(name); !errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
 			filepath.WalkDir(full, func(path string, d fs.DirEntry, err error) error {
 				if err == nil && !d.IsDir() {
 					if info, ierr := d.Info(); ierr == nil {
@@ -562,15 +577,12 @@ func (s *Store) cleanupOrphans(now time.Time, res *CleanupResult) {
 			if ierr != nil {
 				continue
 			}
-			if strings.HasSuffix(f.Name(), ".tmp") {
-				if now.Sub(info.ModTime()) > time.Hour {
-					res.Orphans++
-					res.BytesFreed += info.Size()
-					os.Remove(fp)
-				}
+			// A freshly renamed part may not yet be in the metadata snapshot.
+			// Apply the same grace period as for in-flight temporary files.
+			if now.Sub(info.ModTime()) <= time.Hour {
 				continue
 			}
-			if !knownParts[normalizedPartPath(fp)] {
+			if strings.HasSuffix(f.Name(), ".tmp") || !knownParts[normalizedPartPath(fp)] {
 				res.Orphans++
 				res.BytesFreed += info.Size()
 				os.Remove(fp)
