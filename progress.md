@@ -1,12 +1,39 @@
 # TRANSFER.EXE — Lộ trình và nhật ký điều tra
 
-**Cập nhật:** 20/12/2026 · **Giai đoạn:** đã phát hành Docker `2.0.0-rc.3` (mã `b7be410`), chờ thử trên CasaOS.
+**20/12/2026 — rc.3.2:** [x] test treo PUT/đặt lượt, phục hồi GET · [x] watchdog và chẩn đoán · [x] Go, race, Chromium, Docker 256 MiB · [x] phát hành tag riêng · [ ] kết quả 24–120 giờ.
+
+Docker Hub `hoantrieu/file-transfer-exe:2.0.0-rc.3.2` linux/amd64, digest index `sha256:4407c770c1385da987b56480fbc1e9c2cacf473ef30288d16086143c82977745` đã đối chiếu registry. Không đổi tag cũ hay CasaOS. Chromium: PUT qua XHR hủy sau 45 s không có tiến độ, tối đa 5 lần gửi mỗi phần; JSON đặt lượt download 15 s. Luồng download đã có timeout 45 s mỗi lần đọc và server có deadline ghi 60 s. Native download do trình duyệt quản lý. Dashboard thêm tổng thời gian đọc body/ghi phản hồi và số timeout upload; không phải tốc độ mạng thuần.
+
+Test chặn PUT trước sửa không hiện shareCard; sau sửa thử lại thành công và đặt lượt download bị treo trả quyền điều khiển (rút ngắn timer trong test). `go test ./...`, `go test -race ./...`, `go vet ./...`, recovery_browser, queue_reload, queue_upload, queue_download đạt. Các lần thử ban đầu gặp container WSL thoát và rate limit khi dùng chung server; chạy lại container foreground riêng đạt FIFO 3 người mỗi chiều, 6 hash khớp, 96 MiB mỗi chiều, đọc body 513 ms, ghi phản hồi 623 ms, hàng đợi trống. Không so sánh trực tiếp với tunnel.
+
+Đã chạy smoke `tests/soak_rc32.py` (16 MiB, SHA-256 khớp) và khởi chạy nền `python tests/soak_rc32.py docs/benchmarks/rc32-soak-20261220`. Docker loopback 256 MiB, mẫu 16 MiB qua API raw 3 luồng mỗi 15 phút, 481 mẫu dự kiến, hạn dữ liệu 1 ngày. `samples.csv` dùng UTC, `dashboard.log` theo từng mẫu. Dừng nếu lỗi hoặc trễ lịch >120 s. Cần máy/WSL và phiên chạy liên tục; chưa có kết luận dài hạn.
+
+**Giai đoạn thử cục bộ rc.3.2:** [x] tái hiện bằng test · [x] giới hạn đọc khi đứng và gia hạn theo byte · [x] kiểm tra retry/Cancel · [x] chạy bộ test.
+
+`TestIdlePartTimeoutCanRetry` trước sửa: 400, hạn đọc còn gần 5 phút. Nay raw và gzip dùng chung hạn 35 giây mỗi lần đọc, trần 5 phút/phần; thay ticker bằng gia hạn khi đọc được byte, tối đa mỗi 20 giây. Thử TCP thật trên localhost: PUT 1 MiB chỉ gửi 1 byte, nhận HTTP 408 sau 35,0 s; gửi lại cùng vé 204, complete 200. Chromium Cancel đạt; `go test ./...`, `go vet ./...`, `go test -race ./internal/httpx ./internal/queue` đạt. Chưa đo lại qua tunnel, chưa xử lý trường hợp treo trước khi request tới server hoặc xác minh suy giảm sau 24–120 giờ.
+
+**Mốc trước:** 20/12/2026 · đã phát hành Docker `2.0.0-rc.3.1` (mã `bf76752`) và thử qua tunnel HTTPS thật.
+
+**Benchmark 02:36–02:40 UTC+7:** [Báo cáo 7 lượt](docs/benchmarks/rc31-20261220/README.md) · [CSV](docs/benchmarks/rc31-20261220/runs.csv) · [Nhật ký request](docs/benchmarks/rc31-20261220/events.jsonl). 600 MiB mỗi chiều dữ liệu hữu ích; 7/7 khớp SHA-256. LAN/tunnel mặc định 100 MiB: upload 11,70/3,94 MiB/s, download 66,85/14,99 MiB/s. Phục hồi thành công khi chủ động ngắt PUT và luồng GET trong Chromium. Chưa kết luận về uptime; giữ 3 luồng để đối chứng lần sau.
+
+**Mốc CasaOS do người dùng cung cấp, 20/12/2026:** host chạy 21 ngày 17 giờ, tiến trình chỉ 24 phút, restart 0, OOMKilled=false. Lúc rảnh: CPU 0,02%, Docker 5,348 MiB / 7,616 GiB (không thấy giới hạn 256 MiB), heap 472 KiB, 10 goroutine, SQLite/WAL 404/160 KiB. UP và DOWN mỗi chiều 22.020.108 byte, đúng tổng hai mẫu thử. Tổng ms: chờ 0, ghi 1.363, xác minh 225, dọn 247 (1 lần), retry/ngắt 0. PSI I/O host full avg10/60/300 = 0,20/0,43/0,42%. Chưa biết mount thật của /data trong container; chưa quy được thời gian ghi cho từng tệp. Cần so sánh cùng tệp LAN/tunnel và chụp số liệu khi chậm trước khi restart, không xóa dữ liệu.
+
+**Thử qua tunnel:** Chromium nhận HTTP 200, health `ok` đúng rc.3.1. Giữ PUT của A tại trình duyệt; B reload, C hủy, D đóng tab lần lượt ở vị trí 2. Sau mỗi lần server còn A và 0 người chờ; B không báo chọn lại file. Tệp ngẫu nhiên 5.242.892 byte: từ lúc cho PUT chạy đến khi hiện liên kết 2,354 s; tải vào OPFS 0,734 s, SHA-256 khớp. Hai hàng trống sau thử. Bốn yêu cầu xóa phiên thử trả 401 (cần quyền quản trị); đã chọn hạn 1 ngày. Không phải phép đo tốc độ dài hạn hoặc thử mất mạng thật.
+
+**Lưu trữ CasaOS:** host `/DATA/AppData/transfer-exe/data` → container `/data` qua `fuse.mergerfs`. Nhánh SSD không có thư mục ứng dụng; nhánh HDD sdb1 ext4 chứa 7,6 GiB blobs, SQLite 404 KiB, WAL 161 KiB, tổng 1.941 tệp. RAM available 4,7 GiB; swap dùng 684 MiB trên host, không chứng minh đang swap liên tục. PSI full 10/60/300 s: 0,62/0,52/0,38%. Memory=8177844224 B, MemorySwap=16355688448 B, cổng 18080.
+
+**Đối chứng LAN/tunnel rc.3.1:** Chromium, cùng mẫu ngẫu nhiên 16 MiB, 4 upload qua UI (hạn 1 ngày), 4 GET không cache cùng ID đầu bằng fetch vào RAM, SHA-256 đều khớp. Theo thứ tự LAN/Tunnel/Tunnel/LAN: upload từ click đến link 2058/8846/6080/2198 ms; GET 260/1152/1098/251 ms. PUT 4 MiB LAN 110–187 ms, tunnel 1694–6225 ms; complete 169–197 và 283–303 ms. Hai hàng về 0. Chênh lệch lớn theo đường truyền trong mẫu ngắn, chưa xác định thành phần mạng cụ thể hay nguyên nhân sau nhiều ngày. Không đổi volume hoặc restart. Lặp lại khi chậm, lấy dashboard trước/sau.
+
+**Kiểm tra chậm sau nhiều ngày (rc.3.1):** chưa xác nhận đã khắc phục. Một mẫu Chromium qua tunnel với 16 MiB ngẫu nhiên, hạn 1 ngày: từ click đến link 10,452 s (1,53 MiB/s, gồm hoàn tất), POST complete 275 ms, click tải đến ghi xong 1,116 s (14,34 MiB/s), SHA-256 khớp, hàng đợi trống trước/sau. Thiếu mẫu LAN cùng thời điểm. Không suy ra nguyên nhân từ một mẫu.
+
+**Đối chứng riêng trên Docker cục bộ 256 MiB:** A gửi 1 KiB rồi ngừng 65 s trong PUT 1 MiB. B vẫn chờ, health vẫn ok; gửi nốt thành công, B được cấp lượt. `uploadPart` gia hạn mỗi 20 s không dựa vào tiến độ, deadline đọc 5 phút; phía web PUT chưa đặt timeout riêng. Có thể gây chờ khi kết nối đứng, không chứng minh nguyên nhân chậm sau nhiều ngày. Chưa đổi mã hoặc cấu hình máy chủ.
 
 **Ưu tiên sau rc.3:** xử lý reload, hủy và kiểm tra kết nối của vé chờ.
 
 - [x] Docker rc.3: A giữ chỗ, B và C chờ. B reload, server vẫn ghi 2 người chờ và B thấy `RESUME: RESELECT THE SAME FILE` dù chưa gửi dữ liệu. Test đồng hồ giả xác nhận B mất kết nối được đôn lên vẫn chặn C sau hạn 20 giây ở cả hai hàng.
 - [x] Khi rời trang, gửi DELETE keepalive cho vé upload hoặc vé download đang chờ; chỉ nhắc tiếp tục nếu có phần đã lưu. Poll 2,5 giây, hủy truy vấn treo sau 6 giây. Khi đôn lượt chưa có xác nhận, giữ hạn 20 giây từ lần liên lạc cuối thay vì tự gia hạn thêm 30/60 giây. Không thay đổi lease của luồng đang truyền.
-- [x] Kiểm tra cục bộ `transfer-queue-local` 256 MiB: B reload còn 1 người chờ, C tiến lên; đóng tab, hủy, reload hàng tải xuống đều trả đúng vé. Reload sau phần 1/2 chỉ gửi lại phần 2. Go, race, vet, recovery đạt. Ba bài Chromium queue chạy đồng thời bị timeout, chạy riêng từng bài đều đạt. Chưa phát hành bản sửa này lên Docker Hub.
+- [x] Kiểm tra cục bộ `transfer-queue-local` 256 MiB: B reload còn 1 người chờ, C tiến lên; đóng tab, hủy, reload hàng tải xuống đều trả đúng vé. Reload sau phần 1/2 chỉ gửi lại phần 2. Go, race, vet, recovery đạt. Ba bài Chromium queue chạy đồng thời bị timeout, chạy riêng từng bài đều đạt.
+- [x] Phát hành `hoantrieu/file-transfer-exe:2.0.0-rc.3.1` (`linux/amd64`), digest Docker Hub `sha256:88e08b32b52a1ad51574a2515cbf14dd616a87bc9cc4c3b92e2a5e330198eb7a`. Đã chạy lại `queue_reload_e2e.js`, healthcheck và `/api/healthz` trên image 256 MiB. Digest rc.3 không đổi.
 
 **Bước tiếp theo:** đo trên máy chủ thật khi còn nhanh và khi bắt đầu chậm, trước khi khởi động lại. So sánh thời gian chờ I/O, thời gian PUT, mã lỗi và số lượt tải với cùng một tệp. Chưa chạy thử nghiệm nhiều ngày hoặc thay đổi hạn mức RAM trên CasaOS.
 

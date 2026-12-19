@@ -123,5 +123,23 @@
     setInterval(() => updateLaneStatus(el), 3000);
   }
 
-  window.QueueUI = { fmtEta, setRank, restoreTitle, beepOnTurn, poll, release, startLaneStatus, refreshLaneStatus };
+  // Bound both headers and JSON reads; never apply this to a file stream.
+  async function request(url, options = {}, timeout = 15000) {
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    const timer = setTimeout(() => controller.abort(new DOMException('Request timed out','TimeoutError')), timeout);
+    const parent = options.signal;
+    if (parent?.aborted) abort();
+    else parent?.addEventListener('abort', abort, {once:true});
+    try {
+      const response = await fetch(url, {...options, signal:controller.signal});
+      const data = await response.json();
+      return {ok:response.ok, status:response.status, data};
+    } finally {
+      clearTimeout(timer);
+      parent?.removeEventListener('abort', abort);
+    }
+  }
+
+  window.QueueUI = { request, fmtEta, setRank, restoreTitle, beepOnTurn, poll, release, startLaneStatus, refreshLaneStatus };
 })();

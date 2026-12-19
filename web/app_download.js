@@ -95,9 +95,9 @@ leaveConfirm.addEventListener("click", (e) => {
 });
 
 async function load() {
-  const r = await fetch(`/api/downloads/${id}/info?verify=1`, {cache:"no-store"});
+  const r = await QueueUI.request(`/api/downloads/${id}/info?verify=1`, {cache:"no-store"}, 120000);
   if (!r.ok) {
-    const e = await r.json().catch(()=>({}));
+    const e = r.data;
     const code = e.error && e.error.code;
     const isExpired = code === "expired";
     setDownloadState(isExpired ? "expired" : "notfound");
@@ -111,7 +111,7 @@ async function load() {
       </div>`;
     return;
   }
-  const info = await r.json();
+  const info = r.data;
   setDownloadState("idle");
   $("statusLine").textContent = "Ready to download.";
   const area = $("downloadArea");
@@ -207,10 +207,10 @@ async function waitForDownload(ticketId) {
 }
 
 async function acquireDownload() {
-  const r = await fetch(`/api/downloads/${id}/queue`, {method:"POST"});
+  const r = await QueueUI.request(`/api/downloads/${id}/queue`, {method:"POST"});
   if (r.status === 503) { toast("QUEUE FULL - TRY LATER"); return null; }
   if (!r.ok) { toast("DOWNLOAD FAILED"); return null; }
-  const st = await r.json();
+  const st = r.data;
   activeQueueTicket = st.ticketId || activeQueueTicket;
   if (st.state !== "active") {
     await waitForDownload(st.ticketId);
@@ -410,7 +410,9 @@ window.addEventListener("pagehide", () => {
 
 if (window.QueueUI) QueueUI.startLaneStatus($("laneStatus"));
 
-load();
+load().catch(() => {
+  $("statusLine").textContent = "Could not load file details. Reload to retry.";
+});
 
 // accent
 if (window.initAccent) initAccent();

@@ -222,9 +222,9 @@ async function startUploadInner(signal) {
     try {
       const p = JSON.parse(raw);
       if (p.name === f.name && p.size === f.size && p.lastModified === f.lastModified && p.type === f.type) {
-        const sr = await fetch(`/api/uploads/${p.uploadId}`,{signal});
+        const sr = await QueueUI.request(`/api/uploads/${p.uploadId}`,{signal});
         if (sr.ok) {
-          const s = await sr.json();
+          const s = sr.data;
           if (s.status === "uploading") {
             uploadId = p.uploadId; totalParts = s.totalParts; queue = s.queue || null;
             compression = s.compression || null;
@@ -235,15 +235,15 @@ async function startUploadInner(signal) {
     } catch (e) {}
   }
   if (!uploadId) {
-    let res = await fetch("/api/uploads", {method:"POST", signal, headers:{"Content-Type":"application/json"},
+    let res = await QueueUI.request("/api/uploads", {method:"POST", signal, headers:{"Content-Type":"application/json"},
       body: JSON.stringify({name: f.name, size: f.size, mime: f.type || "application/octet-stream", expiryDays})});
     if (!res.ok) {
-      const e = await res.json().catch(()=>({}));
+      const e = res.data;
       toast(((e.error && e.error.message) || "CREATE FAILED").toUpperCase());
       reset();
       return;
     }
-    const info = await res.json();
+    const info = res.data;
     uploadId = info.uploadId; chunkSize = info.chunkSize; totalParts = info.totalParts; queue = info.queue || null;
     compression = info.compression || null;
   }
@@ -303,12 +303,38 @@ async function gzipPart(rawBuf) {
   return gz;
 }
 
+// XHR exposes upload progress; a fixed fetch timeout would kill slow but
+// healthy parts. A stalled attempt is retried without cancelling its siblings.
+function sendPart(url, headers, body, signal) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('PUT', url);
+    for (const [key,value] of Object.entries(headers)) xhr.setRequestHeader(key,value);
+    let timer;
+    const abort = () => xhr.abort();
+    const refresh = () => {
+      clearTimeout(timer);
+      timer = setTimeout(abort, 45000);
+    };
+    xhr.upload.onprogress = refresh;
+    xhr.onload = () => resolve({status:xhr.status, ok:xhr.status>=200 && xhr.status<300, text:xhr.responseText});
+    xhr.onerror = xhr.onabort = () => reject(new Error('PUT interrupted'));
+    xhr.onloadend = () => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', abort);
+    };
+    if (signal.aborted) return reject(signal.reason);
+    signal.addEventListener('abort', abort, {once:true});
+    refresh();
+    xhr.send(body);
+  });
+}
+
 async function uploadAll(signal) {
   const u = currentUpload; const f = u.file;
   // get received parts
-  let statusRes = await fetch(`/api/uploads/${u.uploadId}?peek=1`,{signal});
-  let status = {};
-  if (statusRes.ok) status = await statusRes.json().catch(()=>({}));
+  const statusRes = await QueueUI.request(`/api/uploads/${u.uploadId}?peek=1`,{signal});
+  const status = statusRes.data;
   const received = status.receivedParts || [];
   if (!statusRes.ok) throw new Error("cannot fetch upload status");
   const receivedSet = new Set(received);
@@ -365,12 +391,10 @@ async function uploadAll(signal) {
         if (attempt) headers["X-Transfer-Retry"] = "1";
         let r;
         try {
-          r = await fetch(`/api/uploads/${u.uploadId}/parts/${p.n}`, {
-            method: "PUT", headers, body, signal
-          });
+          r = await sendPart(`/api/uploads/${u.uploadId}/parts/${p.n}`, headers, body, signal);
         } catch (e) { if (signal.aborted) return; }
         if (r?.status === 202) {
-          const info = await r.json();
+          const info = JSON.parse(r.text);
           if (!signal.aborted && info.queue) await ensureUploadSlot(info.queue);
           continue;
         }
@@ -397,9 +421,9 @@ async function uploadAll(signal) {
   await Promise.all(Array.from({length: concurrency}, () => worker()));
   if (signal.aborted) return;
   // complete
-  const cres = await fetch(`/api/uploads/${u.uploadId}/complete`, {method:"POST",signal,headers:{"X-Upload-Ticket":currentQueueTicket || ""}});
-  if (cres.status !== 200) { const e = await cres.json().catch(()=>({})); toast((e.error&&e.error.message)||"COMPLETE FAILED"); return; }
-  const cinfo = await cres.json();
+  const cres = await QueueUI.request(`/api/uploads/${u.uploadId}/complete`, {method:"POST",signal,headers:{"X-Upload-Ticket":currentQueueTicket || ""}},300000);
+  if (cres.status !== 200) { toast(cres.data.error?.message||"COMPLETE FAILED"); return; }
+  const cinfo = cres.data;
   currentQueueTicket = null;
   hideQueuePanel();
   forgetPending(u.uploadId);

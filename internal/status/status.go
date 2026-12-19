@@ -7,6 +7,7 @@ import (
 
 // Metrics contains aggregate counters only, never per-transfer identifiers.
 type Metrics struct {
+	ReceiveNS, SendNS, UploadTimeouts                          int64
 	UploadOriginal, UploadWire, DownloadOriginal, DownloadWire int64
 	QueueNS, WriteNS, VerifyNS, CleanupNS                      int64
 	Retries, Interrupted, Cleanups                             int64
@@ -70,6 +71,9 @@ func (t *Tracker) Record(m Metrics) {
 	t.metrics.DownloadOriginal += m.DownloadOriginal
 	t.metrics.DownloadWire += m.DownloadWire
 	t.metrics.WriteNS += m.WriteNS
+	t.metrics.ReceiveNS += m.ReceiveNS
+	t.metrics.SendNS += m.SendNS
+	t.metrics.UploadTimeouts += m.UploadTimeouts
 	t.metrics.VerifyNS += m.VerifyNS
 	t.metrics.CleanupNS += m.CleanupNS
 	t.metrics.Retries += m.Retries

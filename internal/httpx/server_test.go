@@ -14,6 +14,7 @@ import (
 	"sync"
 	"testing"
 	"testing/fstest"
+	"testing/iotest"
 	"time"
 
 	"transfer/internal/config"
@@ -111,6 +112,11 @@ func TestRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	report, _ := json.Marshal(srv.tracker.Snapshot())
+	for _, field := range []string{"ReceiveNS", "SendNS", "UploadTimeouts"} {
+		if !bytes.Contains(report, []byte(`"`+field+`":`)) {
+			t.Errorf("missing %s", field)
+		}
+	}
 	for _, want := range []string{`"UploadOriginal":5000`, `"UploadWire":5000`, `"DownloadWire":5000`, `"DownloadOriginal":5000`, `"VerifyNS":`, `"WriteNS":`, `"CleanupNS":`} {
 		if !bytes.Contains(report, []byte(want)) {
 			t.Errorf("missing %s", want)
@@ -541,6 +547,30 @@ type deadlineRecorder struct {
 func (w *deadlineRecorder) SetReadDeadline(deadline time.Time) error {
 	w.readDeadline = deadline
 	return nil
+}
+
+func TestIdlePartTimeoutCanRetry(t *testing.T) {
+	srv, _ := newTestServer(t)
+	srv.tracker = status.New()
+	u, err := srv.st.CreateUpload("idle.bin", 1024, "application/octet-stream", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	put := func(body io.Reader) *deadlineRecorder {
+		w := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+		srv.uploadPart(w, httptest.NewRequest(http.MethodPut, "/", body), u.ID, "1")
+		return w
+	}
+	w := put(io.MultiReader(strings.NewReader("x"), iotest.ErrReader(os.ErrDeadlineExceeded)))
+	if srv.tracker.Snapshot().Metrics.UploadTimeouts != 1 {
+		t.Fatal("missing timeout counter")
+	}
+	if w.Code != http.StatusRequestTimeout || time.Until(w.readDeadline) > 40*time.Second || time.Until(w.readDeadline) <= 0 {
+		t.Fatalf("status=%d remaining=%v", w.Code, time.Until(w.readDeadline))
+	}
+	if retry := put(bytes.NewReader(make([]byte, 1024))); retry.Code != 204 {
+		t.Fatalf("retry: %d %s", retry.Code, retry.Body)
+	}
 }
 
 func TestPartUploadBoundsReadTime(t *testing.T) {

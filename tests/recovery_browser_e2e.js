@@ -5,24 +5,52 @@ const crypto = require("node:crypto");
 const base = process.env.BASE || "http://127.0.0.1:19143";
 const hash = data => crypto.createHash("sha256").update(data).digest("hex");
 
+async function watchdog(browser) {
+  const page = await browser.newPage();
+  await page.addInitScript(() => {
+    const timer = window.setTimeout;
+    window.setTimeout = (fn, ms, ...args) => timer(fn, ms === 45000 || ms === 15000 ? 800 : ms, ...args);
+    window.showSaveFilePicker = async () => (await navigator.storage.getDirectory()).getFileHandle('out',{create:true});
+  });
+  await page.goto(base);
+  let attempts = 0;
+  await page.route('**/parts/1', route => ++attempts === 1 ? undefined : route.continue());
+  await page.setInputFiles('#fileInput',{name:'stall.bin',mimeType:'application/octet-stream',buffer:Buffer.alloc(1024)});
+  const created = page.waitForResponse(r=>r.url()===base+'/api/uploads');
+  await page.click('#uploadBtn');
+  const {uploadId} = await (await created).json();
+  await page.locator('#shareCard').waitFor({timeout:6000});
+  assert.equal(attempts,2);
+  await page.goto(base+'/d/'+uploadId);
+  await page.route('**/downloads/*/queue',()=>{});
+  await page.click('#dlBtn');
+  await page.waitForFunction(()=>!document.querySelector('#dlBtn').disabled,null,{timeout:4000});
+  assert.match(await page.textContent('#toast'),/FAILED|TIMEOUT/);
+  await page.close();
+  console.log('watchdog OK');
+}
+
 async function cancellation(browser) {
   const page = await browser.newPage();
   await page.goto(base);
   await page.evaluate(() => {
-    const original = window.fetch;
-    window.signals = [];
-    window.fetch = (url, opts) => {
-      if (opts?.method === "PUT") signals.push(opts.signal);
-      return original(url, opts);
+    const original = XMLHttpRequest.prototype.open;
+    window.puts = window.aborts = 0;
+    XMLHttpRequest.prototype.open = function(method,...args) {
+      if (method === 'PUT') {
+        puts++;
+        this.addEventListener('abort',()=>aborts++);
+      }
+      return original.call(this,method,...args);
     };
   });
   const pending = [];
   await page.route("**/parts/*", route => pending.push(route));
   await page.setInputFiles("#fileInput", { name:"cancel.zip", mimeType:"application/zip", buffer:Buffer.alloc(10*1024*1024) });
   await page.click("#uploadBtn");
-  await page.waitForFunction(() => signals.length === 3);
+  await page.waitForFunction(() => puts === 3);
   await page.click("#cancelBtn");
-  assert.ok(await page.evaluate(() => signals.every(s => s?.aborted)), "outstanding PUTs not aborted");
+  assert.equal(await page.evaluate(() => aborts), 3, "outstanding PUTs not aborted");
   await page.unroute("**/parts/*");
   await Promise.all(pending.map(r => r.abort().catch(()=>{})));
   await Promise.all([page.waitForResponse(r => r.url().endsWith("/complete") && r.status()===200),
@@ -114,6 +142,8 @@ async function recovery(browser) {
 (async()=>{
   const browser=await chromium.launch({headless:process.env.PW_HEADLESS==="true"});
   try {
+    if(!process.argv[2] || process.argv[2]==='watchdog') await watchdog(browser);
+    if(process.argv[2]==='watchdog') return;
     if(process.argv[2]!=="cancel") await recovery(browser);
     if(process.argv[2]!=="resume") await cancellation(browser);
     console.log("PASS");

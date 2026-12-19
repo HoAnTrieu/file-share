@@ -525,9 +525,38 @@ func (w *timedWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
+type partReader struct {
+	elapsed time.Duration
+	io.Reader
+	controller       *http.ResponseController
+	limit, nextTouch time.Time
+	touch            func()
+}
+
+func (p *partReader) Read(buf []byte) (int, error) {
+	// A stalled read must end before the lease expires, leaving time to retry.
+	deadline := time.Now().Add(35 * time.Second)
+	if deadline.After(p.limit) {
+		deadline = p.limit
+	}
+	if err := p.controller.SetReadDeadline(deadline); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return 0, err
+	}
+	start := time.Now()
+	n, err := p.Reader.Read(buf)
+	p.elapsed += time.Since(start)
+	if n > 0 && !time.Now().Before(p.nextTouch) {
+		p.touch()
+		p.nextTouch = time.Now().Add(20 * time.Second)
+	}
+	return n, err
+}
+
 func (s *Server) uploadPart(w http.ResponseWriter, r *http.Request, id string, partStr string) {
 	// Bound the time spent receiving a part, including a stalled client.
-	if err := http.NewResponseController(w).SetReadDeadline(time.Now().Add(5 * time.Minute)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+	controller := http.NewResponseController(w)
+	limit := time.Now().Add(5 * time.Minute)
+	if err := controller.SetReadDeadline(limit); err != nil && !errors.Is(err, http.ErrNotSupported) {
 		jsonErr(w, "server_error", "could not set upload deadline", 500)
 		return
 	}
@@ -570,31 +599,28 @@ func (s *Server) uploadPart(w http.ResponseWriter, r *http.Request, id string, p
 	h := newHasher()
 	buf := make([]byte, 64*1024)
 	var written int64
-	// A slow client can take longer than the 60-second lease for one part.
-	// Keep its lane alive while the bounded body is being received.
-	stopLease := make(chan struct{})
-	leaseDone := make(chan struct{})
-	go func() {
-		defer close(leaseDone)
-		ticker := time.NewTicker(20 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-stopLease:
-				return
-			case <-ticker.C:
-				if !s.q.TouchUpload(ticket) {
-					return
-				}
+	body := &partReader{Reader: r.Body, controller: controller, limit: limit,
+		nextTouch: time.Now().Add(20 * time.Second),
+		touch: func() {
+			if s.q.TouchUpload(ticket) {
 				s.st.TouchUpload(id)
 			}
+		},
+	}
+	readFailure := func(err error, message string) {
+		tmp.Close()
+		if os.IsTimeout(err) {
+			s.tracker.Record(status.Metrics{UploadTimeouts: 1})
+			jsonErr(w, "upload_timeout", "part read timed out", http.StatusRequestTimeout)
+			return
 		}
-	}()
-	defer func() { close(stopLease); <-leaseDone }()
+		jsonErr(w, "bad_request", message, 400)
+	}
 	var storedSize int64
 	disk := &timedWriter{Writer: tmp}
 	defer func() {
 		m := status.Metrics{WriteNS: disk.elapsed.Nanoseconds(), UploadWire: storedSize, UploadOriginal: written}
+		m.ReceiveNS = body.elapsed.Nanoseconds()
 		if r.Header.Get("X-Transfer-Retry") == "1" {
 			m.Retries++
 		}
@@ -604,10 +630,9 @@ func (s *Server) uploadPart(w http.ResponseWriter, r *http.Request, id string, p
 		// Copy the bounded encoded body first. gzip.Reader may buffer ahead,
 		// so teeing it directly to disk can silently truncate gzip members.
 		var copyErr error
-		storedSize, copyErr = io.CopyBuffer(disk, r.Body, buf)
+		storedSize, copyErr = io.CopyBuffer(disk, body, buf)
 		if copyErr != nil {
-			tmp.Close()
-			jsonErr(w, "bad_request", "invalid encoded body", 400)
+			readFailure(copyErr, "invalid encoded body")
 			return
 		}
 		// Decode at most expected+1 bytes and reject trailing gzip members.
@@ -637,7 +662,7 @@ func (s *Server) uploadPart(w http.ResponseWriter, r *http.Request, id string, p
 		}
 	} else {
 		for {
-			n, rerr := r.Body.Read(buf)
+			n, rerr := body.Read(buf)
 			if n > 0 {
 				storedSize += int64(n)
 				if _, werr := disk.Write(buf[:n]); werr != nil {
@@ -652,8 +677,7 @@ func (s *Server) uploadPart(w http.ResponseWriter, r *http.Request, id string, p
 				break
 			}
 			if rerr != nil {
-				tmp.Close()
-				jsonErr(w, "bad_request", rerr.Error(), 400)
+				readFailure(rerr, rerr.Error())
 				return
 			}
 		}
@@ -1132,7 +1156,9 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 				failed = true
 				return
 			}
-			n, err := io.CopyN(w, f, p.StoredSize)
+			out := &timedWriter{Writer: w}
+			n, err := io.CopyN(out, f, p.StoredSize)
+			metrics.SendNS += out.elapsed.Nanoseconds()
 			metrics.DownloadWire += n
 			f.Close()
 			if err != nil {
@@ -1225,7 +1251,9 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if nn > 0 {
+				start := time.Now()
 				nw, werr := w.Write(buf[:nn])
+				metrics.SendNS += time.Since(start).Nanoseconds()
 				metrics.DownloadWire += int64(nw)
 				metrics.DownloadOriginal += int64(nw)
 				if werr != nil || nw != nn {
