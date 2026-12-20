@@ -69,6 +69,7 @@ function selectFile(f) {
   $("fileMeta").textContent = `${formatBytes(f.size)} · ready`;
   $("fileBar").style.width = "0%";
   $("filePct").textContent = "0%";
+  $("speedLine").textContent = "-";
   $("uploadBtn").disabled = false;
   $("shareCard").style.display = "none";
 }
@@ -183,6 +184,7 @@ function ensureUploadSlot(queue) {
 async function startUpload() {
   if (activeUpload || !selectedFile) return;
   const controller = activeUpload = new AbortController();
+  $("speedLine").textContent = "PREPARING";
   try {
     await startUploadInner(controller.signal);
   } catch (e) {
@@ -205,7 +207,11 @@ async function startUpload() {
       clearTimeout(timer);
     }
     activeUpload = null;
-    if ($("shareCard").style.display !== "block") reset();
+    if ($("shareCard").style.display !== "block") {
+      if ($("speedLine").textContent !== "CANCELLED") $("speedLine").textContent = "UPLOAD STOPPED";
+      $("fileMeta").textContent = formatBytes(selectedFile.size);
+      reset();
+    }
   }
 }
 
@@ -305,7 +311,7 @@ async function gzipPart(rawBuf) {
 
 // XHR exposes upload progress; a fixed fetch timeout would kill slow but
 // healthy parts. A stalled attempt is retried without cancelling its siblings.
-function sendPart(url, headers, body, signal) {
+function sendPart(url, headers, body, signal, onProgress) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('PUT', url);
@@ -316,7 +322,10 @@ function sendPart(url, headers, body, signal) {
       clearTimeout(timer);
       timer = setTimeout(abort, 45000);
     };
-    xhr.upload.onprogress = refresh;
+    xhr.upload.onprogress = event => {
+      refresh();
+      onProgress(Math.min(1, event.loaded / body.byteLength));
+    };
     xhr.onload = () => resolve({status:xhr.status, ok:xhr.status>=200 && xhr.status<300, text:xhr.responseText});
     xhr.onerror = xhr.onabort = () => reject(new Error('PUT interrupted'));
     xhr.onloadend = () => {
@@ -367,10 +376,29 @@ async function uploadAll(signal) {
   // upload with concurrency 3 (bounds in-flight raw + compressed buffers)
   const concurrency = 3;
   let idx = 0;
-  let uploadedBytes = Math.min(f.size, received.reduce((sum, n) => sum + Math.max(0, Math.min(u.chunkSize, f.size - (n-1)*u.chunkSize)), 0));
-  // approximate already
-  let doneCount = received.length;
-  const startTime = Date.now();
+  const resumed = f.size - parts.reduce((sum, p) => sum + p.end - p.start, 0);
+  let confirmed = resumed, doneCount = receivedSet.size, retries = 0;
+  const pending = new Map();
+  const startTime = performance.now();
+  function render(finished = false) {
+    if (signal.aborted) return;
+    // Estimate logical bytes for gzip. Never count a retry twice or report
+    // completion until the server has verified the entire upload.
+    let bytes = confirmed;
+    for (const value of pending.values()) bytes += value;
+    const pct = finished ? 100 : Math.min(99, Math.floor(bytes * 100 / f.size));
+    $("fileBar").style.width = pct + "%";
+    $("filePct").textContent = pct + "%";
+    if (!queueCtl) setProgressTitle(pct);
+    const elapsed = Math.max(0.001, (performance.now() - startTime) / 1000);
+    const speed = (bytes - resumed) / elapsed;
+    const phase = finished ? "DONE" : doneCount === total ? "VERIFYING" :
+      bytes >= f.size ? "WAITING FOR SERVER" : "UPLOADING";
+    const eta = speed > 0 && bytes < f.size ? ` · ETA ${Math.ceil((f.size-bytes)/speed)}s` : "";
+    $("fileMeta").textContent = `${formatBytes(f.size)} · ${formatBytes(Math.round(speed))}/s${eta}`;
+    $("speedLine").textContent = `${phase} · part ${doneCount}/${total}` + (retries ? ` · retries ${retries}` : "");
+  }
+  render();
   async function worker() {
     while (idx < parts.length && !signal.aborted) {
       const p = parts[idx++];
@@ -388,42 +416,59 @@ async function uploadAll(signal) {
       let ok = false;
       for (let attempt = 0; attempt < 5 && !ok && !signal.aborted; attempt++) {
         if (currentQueueTicket) headers["X-Upload-Ticket"] = currentQueueTicket;
-        if (attempt) headers["X-Transfer-Retry"] = "1";
+        if (attempt) {
+          headers["X-Transfer-Retry"] = "1";
+          retries++;
+          render();
+        }
         let r;
         try {
-          r = await sendPart(`/api/uploads/${u.uploadId}/parts/${p.n}`, headers, body, signal);
+          r = await sendPart(`/api/uploads/${u.uploadId}/parts/${p.n}`, headers, body, signal, fraction => {
+            pending.set(p.n, (p.end - p.start) * fraction);
+            render();
+          });
         } catch (e) { if (signal.aborted) return; }
+        finally { pending.delete(p.n); }
+        if (signal.aborted) return;
         if (r?.status === 202) {
           const info = JSON.parse(r.text);
           if (!signal.aborted && info.queue) await ensureUploadSlot(info.queue);
           continue;
         }
         if (r?.status === 409) throw new Error("upload conflict or expired ticket");
-        ok = r?.ok;
+        ok = r?.status === 204;
+        // A proxy may drop the response after the server committed the part.
+        // Peek without acquiring a new ticket, including on the final attempt.
+        if (!r || r.status === 408 || r.status >= 500) {
+          const peek = await QueueUI.request(`/api/uploads/${u.uploadId}?peek=1`,
+            {signal, cache:"no-store"}, 5000).catch(() => null);
+          if (signal.aborted) return;
+          ok = peek?.ok && peek.data.uploadId === u.uploadId &&
+            peek.data.partEncoding === encoding && peek.data.receivedParts?.includes(p.n);
+        }
+        if (!ok) render();
         if (!ok && attempt < 4) await new Promise(res=>setTimeout(res, 500*2**attempt));
       }
       if (signal.aborted) return;
       if (!ok) throw new Error("PART " + p.n + " FAILED");
-      uploadedBytes += (p.end - p.start);
+      confirmed += p.end - p.start;
       doneCount++;
-      const pct = Math.min(100, Math.round((doneCount / total) * 100));
-      $("fileBar").style.width = pct + "%";
-      $("filePct").textContent = pct + "%";
-      if (window.setProgressTitle) setProgressTitle(pct);
-      const elapsed = (Date.now() - startTime) / 1000;
-      const speed = uploadedBytes / Math.max(1, elapsed);
-      const remaining = f.size - uploadedBytes;
-      const eta = speed > 0 ? Math.round(remaining / speed) : 0;
-      $("fileMeta").textContent = `${formatBytes(f.size)} · ${formatBytes(speed)}/s · ETA ${eta}s`;
-      $("speedLine").textContent = `part ${doneCount}/${total}`;
+      render();
     }
   }
-  await Promise.all(Array.from({length: concurrency}, () => worker()));
+  // Keep the rate and ETA current even between sparse progress events.
+  const ticker = setInterval(() => render(), 1000);
+  try {
+    await Promise.all(Array.from({length: concurrency}, () => worker()));
+  } finally {
+    clearInterval(ticker);
+  }
   if (signal.aborted) return;
   // complete
   const cres = await QueueUI.request(`/api/uploads/${u.uploadId}/complete`, {method:"POST",signal,headers:{"X-Upload-Ticket":currentQueueTicket || ""}},300000);
   if (cres.status !== 200) { toast(cres.data.error?.message||"COMPLETE FAILED"); return; }
   const cinfo = cres.data;
+  render(true);
   currentQueueTicket = null;
   hideQueuePanel();
   forgetPending(u.uploadId);
@@ -510,6 +555,7 @@ window.setProgressTitle = setProgressTitle;
 $("uploadBtn").addEventListener("click", startUpload);
 function cancelUpload() {
   activeUpload?.abort();
+  $("speedLine").textContent = "CANCELLED";
   if (queueCtl) queueCtl.stop();
   queueCtl = null;
   if (queueWaitReject) queueWaitReject(new Error("cancelled"));

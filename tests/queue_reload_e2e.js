@@ -62,7 +62,7 @@ const status = async () => (await (await fetch(base+'/api/queue/status')).json()
     const file={name:'partial.bin',mimeType:'application/octet-stream',buffer:Buffer.alloc(5*1024*1024)};
     await partial.setInputFiles('#fileInput',file);
     await partial.click('#uploadBtn');
-    await partial.waitForFunction(()=>document.querySelector('#filePct').textContent==='50%');
+    await partial.waitForFunction(()=>document.querySelector('#filePct').textContent==='80%',null,{timeout:6000});
     await partial.reload();
     await partial.getByText('RESUME: RESELECT THE SAME FILE',{exact:true}).waitFor();
     await partial.waitForFunction(async()=> (await (await fetch('/api/queue/status')).json()).upload.active===0,null,{timeout:4000,polling:200});

@@ -5,6 +5,30 @@ const crypto = require("node:crypto");
 const base = process.env.BASE || "http://127.0.0.1:19143";
 const hash = data => crypto.createHash("sha256").update(data).digest("hex");
 
+async function lostAck(browser) {
+  const page = await browser.newPage();
+  await page.goto(base);
+  const data = Buffer.alloc(5*1024*1024, 65);
+  let attempts = 0;
+  await page.route('**/parts/1', async route => {
+    if (++attempts > 1) return route.continue();
+    const response = await route.fetch();
+    assert.equal(response.status(),204);
+    await route.abort('connectionreset');
+  });
+  await page.setInputFiles('#fileInput',{name:'lost-ack.bin',mimeType:'application/octet-stream',buffer:data});
+  const created = page.waitForResponse(r=>r.url()===base+'/api/uploads');
+  await page.click('#uploadBtn');
+  const {uploadId} = await (await created).json();
+  await page.locator('#shareCard').waitFor({timeout:12000});
+  assert.equal(attempts,1,'already stored part retransmitted');
+  assert.equal(await page.textContent('#filePct'),'100%');
+  const result = await fetch(base+'/api/downloads/'+uploadId);
+  assert.equal(hash(Buffer.from(await result.arrayBuffer())),hash(data));
+  await page.close();
+  console.log('lost ACK OK');
+}
+
 async function watchdog(browser) {
   const page = await browser.newPage();
   await page.addInitScript(() => {
@@ -50,11 +74,19 @@ async function cancellation(browser) {
   await page.click("#uploadBtn");
   await page.waitForFunction(() => puts === 3);
   await page.click("#cancelBtn");
+  assert.equal(await page.textContent('#speedLine'),'CANCELLED');
   assert.equal(await page.evaluate(() => aborts), 3, "outstanding PUTs not aborted");
   await page.unroute("**/parts/*");
   await Promise.all(pending.map(r => r.abort().catch(()=>{})));
-  await Promise.all([page.waitForResponse(r => r.url().endsWith("/complete") && r.status()===200),
-    page.click("#uploadBtn", { timeout:5000 })]);
+  let release;
+  const gate = new Promise(resolve=>release=resolve);
+  await page.route('**/complete', async route=>{await gate;await route.continue()});
+  await page.click('#uploadBtn',{timeout:5000});
+  await page.waitForFunction(()=>document.querySelector('#speedLine').textContent.includes('VERIFYING'));
+  assert.equal(await page.textContent('#filePct'),'99%');
+  release();
+  await page.locator('#shareCard').waitFor();
+  assert.equal(await page.textContent('#filePct'),'100%');
   await page.close();
 }
 
@@ -142,6 +174,8 @@ async function recovery(browser) {
 (async()=>{
   const browser=await chromium.launch({headless:process.env.PW_HEADLESS==="true"});
   try {
+    if(!process.argv[2] || process.argv[2]==='ack') await lostAck(browser);
+    if(process.argv[2]==='ack') return;
     if(!process.argv[2] || process.argv[2]==='watchdog') await watchdog(browser);
     if(process.argv[2]==='watchdog') return;
     if(process.argv[2]!=="cancel") await recovery(browser);

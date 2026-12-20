@@ -1,5 +1,29 @@
 # TRANSFER.EXE — Lộ trình và nhật ký điều tra
 
+**rc.3.3 — 20/12/2026:** UI upload hiển thị byte đang truyền (không đếm trùng retry), tốc độ gần thời gian thực, trạng thái `UPLOADING/VERIFYING/DONE`, retry; status probe nhận phần đã commit dù response bị mất. Giữ nguyên chunk/server, chưa tuyên bố sửa nghẽn ISP/Tunnel. Docker Hub digest `sha256:aa821d0d9473ce79f0365b94ff4b037b2006724e9b411efd4088ab22975bb64c`; Compose CasaOS đã trỏ tag này. Test `go test ./...`, `go vet ./...`, recovery browser, filename và queue reload đạt; Docker 256 MiB health/dashboard đạt. Chưa triển khai CasaOS thật.
+
+**20/12 14:07–14:14 — [sau khi chủ máy báo restart transfer](docs/benchmarks/rc32-post-transfer-20261220/README.md):** 12 MiB LAN 2,842 s, Tunnel 1/2/3 luồng 78,93/101,10/99,14 KiB/s. SHA khớp 4/4. Không phục hồi upload sau hai lần restart riêng. Ưu tiên đối chứng cùng máy, cùng tệp, khác mạng thay vì xóa volume.
+
+**20/12 13:50–13:58 — [BM-24–27 sau restart cloudflared do chủ máy báo](docs/benchmarks/rc32-post-cloudflared-20261220/README.md):** Tunnel 12 MiB UP 1/2/3 luồng 90,71/69,95/81,99 KiB/s, GET 22,51–25,81 MiB/s. Không phục hồi tốc độ gửi. LAN 3 luồng 2,910 s, 4/4 hash khớp. CasaOS Viettel, máy BM-22 VNPT, điện thoại BM-23 Viettel. Chưa xác định nguyên nhân theo ISP.
+
+**BM-23 — [điện thoại Viettel 5G](docs/benchmarks/rc32-diagnostic-20261220/README.md):** 4,6 MB, UP 9,2 KB/s (2/2), DOWN 4,1 MB/s. Người dùng xác nhận chờ lâu khi gửi, tải về nhanh. Chưa xác định nguyên nhân hay xác nhận toàn bộ hostname.
+
+**BM-22 — [máy khác ISP cách khoảng 50 km](docs/benchmarks/rc32-diagnostic-20261220/README.md):** ảnh giữa phiên 212,1 MB, UP 20,3 MB/s (26/54), DOWN 18,3 MB/s (68,0 MB). Chưa xác nhận cùng đường Tunnel hoặc cùng thời điểm. Hoãn restart; đối chứng cùng máy/tệp qua hai mạng.
+
+**20/12 — [Mạng sau BM-21](docs/benchmarks/rc32-diagnostic-20261220/README.md):** MySpeed 24/24 thành công, DOWN host thấp nhất 303,84 Mbps, không đo tuyến tới Cloudflare. Connector host mode, log QUIC/SIN, 18 `context canceled` chưa có tương quan theo giờ. `cdc_ncm` đếm phát theo timer, không suy ra lỗi. Tiếp theo đối chứng cùng client qua mạng khác, giữ nguyên server.
+
+**20/12 12:54 UTC+7 — [CasaOS sau BM-21](docs/benchmarks/rc32-diagnostic-20261220/README.md):** uptime ứng dụng 9h19m09s, restart 0, không OOM. Từ T0, tổng đọc body +1.461,165 s, ghi tệp +13,706 s, DOWN +348 MiB đúng các lượt thành công. Chưa có bằng chứng cạn tài nguyên. Phân biệt hết vé và timeout đọc. Ưu tiên đối chứng mạng ngoài LAN trước restart hoặc sửa code.
+
+**20/12/2026 12:49–12:54 UTC+7 — BM-21:** [Tắt QUIC phía Chromium](docs/benchmarks/rc32-diagnostic-20261220/README.md) không phục hồi upload Tunnel 12 MiB. 6 XHR status 0, 3 chưa kết thúc khi hết 240 s chờ link. Không xác nhận được HTTP/2 hay nguyên nhân lỗi. Hai hàng đã trống. Không đổi server.
+
+**20/12/2026 12:41–12:49 UTC+7 — [chẩn đoán số luồng](docs/benchmarks/rc32-diagnostic-20261220/README.md):** cùng 12 MiB, Tunnel h3 1/2/3 luồng lần lượt 169,435/164,687/162,122 giây, LAN 3 luồng 3,017 giây. Cả bốn SHA khớp. Giảm luồng không khôi phục tốc độ. Cần đối chiếu giao thức phía trình duyệt và số liệu CasaOS trước khi sửa.
+
+**20/12/2026 11:56–12:13 UTC+7 — [đo lại sau khoảng 8h17 từ T0](docs/benchmarks/rc32-auto-20261220-1156/README.md):** hai lượt UP Tunnel 100 MiB chưa xong sau 240 s (RAW 3/25, GZIP 6/25 phần nhận 204). GZIP vẫn có tiến độ. UP LAN RAW 4,575 rồi 11,832 MiB/s; GET RAW Tunnel riêng 20,272 MiB/s. Ba lượt hoàn tất khớp SHA. Không restart hay sửa ứng dụng. Chưa xác nhận uptime CasaOS. Soak Docker cục bộ riêng bị hủy khi môi trường chạy lệnh khởi động lại, chỉ có 4 mẫu tới phút 45, không dùng làm kết quả 120 giờ.
+
+**Sau benchmark AUTO:** [Đối chiếu dashboard tại uptime 8m29s](docs/benchmarks/rc32-auto-20261220/README.md). Hai bộ đếm UP đều cao hơn mẫu 1.458.085 byte, chênh lệch do nén khớp 103.447.300 byte. Không timeout hay restart. Yêu cầu bản sau: hỗ trợ Terminal CasaOS gọi `/bin/sh` mà không cần root; rc.3.2 `FROM scratch` không có shell. Đề xuất tag CasaOS riêng, chưa phát hành.
+
+**20/12/2026 03:39–03:41 UTC+7 — [rc.3.2 AUTO trên CasaOS](docs/benchmarks/rc32-auto-20261220/README.md):** Chromium qua LAN và tunnel, 4 × 100 MiB, 100 PUT 204 không retry, 4 GET 200, SHA-256 khớp, hàng đợi trống trước/sau. 400 MiB nguồn → 301,345 MiB body PUT. Mẫu lặp giảm 49,328% nhưng thời gian upload tunnel 18,227 s so với 17,955 s mẫu ngẫu nhiên; không phải phép thử cùng mẫu auto/off hoặc kiểm tra uptime dài hạn.
+
 **20/12/2026 — rc.3.2:** [x] test treo PUT/đặt lượt, phục hồi GET · [x] watchdog và chẩn đoán · [x] Go, race, Chromium, Docker 256 MiB · [x] phát hành tag riêng · [ ] kết quả 24–120 giờ.
 
 Docker Hub `hoantrieu/file-transfer-exe:2.0.0-rc.3.2` linux/amd64, digest index `sha256:4407c770c1385da987b56480fbc1e9c2cacf473ef30288d16086143c82977745` đã đối chiếu registry. Không đổi tag cũ hay CasaOS. Chromium: PUT qua XHR hủy sau 45 s không có tiến độ, tối đa 5 lần gửi mỗi phần; JSON đặt lượt download 15 s. Luồng download đã có timeout 45 s mỗi lần đọc và server có deadline ghi 60 s. Native download do trình duyệt quản lý. Dashboard thêm tổng thời gian đọc body/ghi phản hồi và số timeout upload; không phải tốc độ mạng thuần.
