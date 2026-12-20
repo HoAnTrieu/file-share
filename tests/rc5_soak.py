@@ -43,6 +43,12 @@ def transfer(base, path, profile, interrupt):
         page.wait_for_selector("#shareCard:visible", timeout=1800000)
         url = page.inner_text("#shareUrl")
         assert url.startswith(base + "/d/") and "#v1." in url
+        qr = page.locator("#qrWrap img")
+        qr.evaluate("img => img.decode()")
+        assert qr.evaluate("""img => {
+          const css = getComputedStyle(img);
+          return img.clientWidth - 2 * parseFloat(css.paddingLeft) === img.naturalWidth;
+        }"""), "QR modules rescaled on desktop"
         sent = time.monotonic()
         print("pre-create / remaining upload seconds", created[0]-start, sent-created[0], flush=True)
         page.close()
