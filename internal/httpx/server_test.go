@@ -448,14 +448,15 @@ func TestConcurrentPartPublication(t *testing.T) {
 		body                 []byte
 		want                 int
 	}{
-		{"raw after gzip", "", "2", other, 400},
+		{"raw after gzip", "", "2", other, 204},
+		{"changed encoding", "", "1", data, 400},
 		{"same gzip retry", "gzip", "1", encoded.Bytes(), 204},
 		{"different gzip part", "gzip", "2", encoded.Bytes(), 204},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv, _ := newTestServer(t)
 			srv.cfg.CompressionMode = "auto"
-			u, err := srv.st.CreateUpload("file.txt", 2048, "text/plain", 7)
+			u, err := srv.st.CreateUploadWithMode(srv.st.NewID(), "file.txt", 2048, "text/plain", 7, "auto")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -771,7 +772,7 @@ func TestGzipUploadDownloadAndRanges(t *testing.T) {
 	}
 }
 
-func TestGzipValidationAndUniformity(t *testing.T) {
+func TestGzipValidationAndImmutablePart(t *testing.T) {
 	srv, _ := newTestServer(t)
 	srv.cfg.CompressionMode = "auto"
 	ts := httptest.NewServer(srv.Handler())

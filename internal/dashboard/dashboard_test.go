@@ -13,6 +13,20 @@ import (
 	"transfer/internal/status"
 )
 
+func TestRenderCompression(t *testing.T) {
+	snap := status.Snapshot{CompressionMode: "force"}
+	if got := Render(snap, false); !strings.Contains(got, "saved=0") || strings.Contains(got, "NaN") {
+		t.Fatal(got)
+	}
+	snap.Stored = status.CompressionStats{GzipParts: 1, OriginalBytes: 10, StoredBytes: 30}
+	got := Render(snap, false)
+	for _, want := range []string{"force", "raw=0", "gzip=1", "original=10", "stored=30", "saved=-20"} {
+		if !strings.Contains(got, want) {
+			t.Fatal(got)
+		}
+	}
+}
+
 func TestSnapshotAndSocketCleanup(t *testing.T) {
 	dir := t.TempDir()
 	tracker := status.New()

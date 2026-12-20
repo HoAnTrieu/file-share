@@ -369,17 +369,6 @@ func (s *Store) GetPart(uploadID string, partNo int) (*Part, error) {
 	return scanPart(row.Scan)
 }
 
-// PartEncoding returns "" until the first part is published. Parts can arrive
-// out of order; use the index instead of loading every part on each PUT.
-func (s *Store) PartEncoding(uploadID string) (string, error) {
-	var encoding string
-	err := s.db.QueryRow(`SELECT encoding FROM parts WHERE upload_id=? ORDER BY part_no LIMIT 1`, uploadID).Scan(&encoding)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil
-	}
-	return encoding, err
-}
-
 func (s *Store) ListParts(uploadID string) ([]Part, error) {
 	rows, err := s.db.Query(`SELECT `+partColumns+` FROM parts WHERE upload_id=? ORDER BY part_no`, uploadID)
 	if err != nil {

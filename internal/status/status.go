@@ -13,7 +13,17 @@ type Metrics struct {
 	Retries, Interrupted, Cleanups                             int64
 }
 
+// CompressionStats counts published parts, not bytes in failed or duplicate requests.
+type CompressionStats struct {
+	RawParts      int64 `json:"rawParts"`
+	GzipParts     int64 `json:"gzipParts"`
+	OriginalBytes int64 `json:"originalBytes"`
+	StoredBytes   int64 `json:"storedBytes"`
+}
+
 type Snapshot struct {
+	CompressionMode              string
+	Stored                       CompressionStats
 	Metrics                      Metrics
 	HeapBytes                    uint64
 	DBBytes, WALBytes, UptimeSec int64
@@ -36,6 +46,8 @@ type Snapshot struct {
 }
 
 type Tracker struct {
+	compressionMode  string
+	stored           CompressionStats
 	metrics          Metrics
 	started          time.Time
 	mu               sync.Mutex
@@ -59,6 +71,27 @@ type Tracker struct {
 }
 
 func New() *Tracker { return &Tracker{started: time.Now(), UploadProgress: -1, DownloadProgress: -1} }
+
+func (t *Tracker) SetCompressionMode(mode string) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.compressionMode = mode
+}
+
+func (t *Tracker) RecordStored(s CompressionStats) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.stored.RawParts += s.RawParts
+	t.stored.GzipParts += s.GzipParts
+	t.stored.OriginalBytes += s.OriginalBytes
+	t.stored.StoredBytes += s.StoredBytes
+}
 
 func (t *Tracker) Record(m Metrics) {
 	if t == nil {
@@ -207,6 +240,7 @@ func (t *Tracker) Snapshot() Snapshot {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return Snapshot{
+		CompressionMode: t.compressionMode, Stored: t.stored,
 		Metrics: t.metrics, UptimeSec: int64(time.Since(t.started).Seconds()),
 		ServerRunning:    t.ServerRunning,
 		ServerError:      t.ServerError,

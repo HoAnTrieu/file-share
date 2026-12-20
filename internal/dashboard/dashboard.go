@@ -155,6 +155,8 @@ func Render(s status.Snapshot, color bool) string {
 		s.UploadActive, s.UploadWaiting, s.DownloadActive, s.DownloadWaiting)
 	fmt.Fprintf(&out, "UPLOAD   %s\nDOWNLOAD %s\n", progress(s.UploadName, s.UploadProgress), progress(s.DownloadName, s.DownloadProgress))
 	m := s.Metrics
+	c := s.Stored
+	fmt.Fprintf(&out, "COMPRESS %s since start  raw=%d gzip=%d  original=%d stored=%d saved=%d B\n", safe(s.CompressionMode, 12), c.RawParts, c.GzipParts, c.OriginalBytes, c.StoredBytes, c.OriginalBytes-c.StoredBytes)
 	fmt.Fprintf(&out, "UPTIME %s  heap %d KiB  goroutines %d  SQLite/WAL %d/%d KiB\n", time.Duration(s.UptimeSec)*time.Second, s.HeapBytes/1024, s.Goroutines, s.DBBytes/1024, s.WALBytes/1024)
 	fmt.Fprintf(&out, "BYTES original/wire  UP %d/%d  DOWN %d/%d  retries %d  interrupted %d\n", m.UploadOriginal, m.UploadWire, m.DownloadOriginal, m.DownloadWire, m.Retries, m.Interrupted)
 	fmt.Fprintf(&out, "TOTAL ms  queue %d  write %d  verify %d  cleanup %d (%d runs)\n", m.QueueNS/1e6, m.WriteNS/1e6, m.VerifyNS/1e6, m.CleanupNS/1e6, m.Cleanups)

@@ -50,6 +50,8 @@ func (s *Server) partLock(id string) *sync.Mutex {
 }
 
 func New(cfg config.Config, st *storage.Store, web fs.FS, tracker *status.Tracker) *Server {
+	cfg.CompressionMode = config.CompressionMode(cfg.CompressionMode, true)
+	tracker.SetCompressionMode(cfg.CompressionMode)
 	var logf func(string)
 	if tracker != nil {
 		logf = tracker.Log
@@ -296,7 +298,7 @@ func (s *Server) createUpload(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, "server_error", err.Error(), 500)
 		return
 	}
-	u, err := s.st.CreateUploadWithID(id, name, size, mime, req.ExpiryDays)
+	u, err := s.st.CreateUploadWithMode(id, name, size, mime, req.ExpiryDays, s.cfg.CompressionMode)
 	if err != nil {
 		s.q.Cancel(qs.TicketID)
 		s.syncQueue()
@@ -314,13 +316,14 @@ func (s *Server) createUpload(w http.ResponseWriter, r *http.Request) {
 		code = 202
 	}
 	writeJSON(w, code, map[string]any{
-		"uploadId":    u.ID,
-		"chunkSize":   s.cfg.ChunkSize,
-		"totalParts":  total,
-		"expiresAt":   u.ExpiresAt,
-		"expiryDays":  u.ExpiryDays,
-		"queue":       qs,
-		"compression": s.compressionOffer(mime),
+		"uploadId":        u.ID,
+		"chunkSize":       s.cfg.ChunkSize,
+		"totalParts":      total,
+		"expiresAt":       u.ExpiresAt,
+		"expiryDays":      u.ExpiryDays,
+		"queue":           qs,
+		"compression":     compressionOffer(u.CompressionMode),
+		"compressionMode": u.CompressionMode,
 	})
 }
 
@@ -383,18 +386,33 @@ func (s *Server) uploadStatus(w http.ResponseWriter, r *http.Request, id string)
 		jsonErr(w, "expired", "upload expired", 410)
 		return
 	}
-	received, _ := s.st.ReceivedParts(id)
+	parts, err := s.st.ListParts(id)
+	if err != nil {
+		jsonErr(w, "server_error", "could not list parts", 500)
+		return
+	}
+	received := make([]int, 0, len(parts))
+	encodings := make(map[int]string, len(parts))
+	for _, part := range parts {
+		received = append(received, part.PartNo)
+		encodings[part.PartNo] = part.Encoding
+	}
+	stats := compressionStats(parts)
 	total := s.st.TotalParts(u.Size, s.cfg.ChunkSize)
 	resp := map[string]any{
-		"uploadId":      u.ID,
-		"name":          u.Name,
-		"size":          u.Size,
-		"status":        u.Status,
-		"receivedParts": received,
-		"totalParts":    total,
-		"chunkSize":     s.cfg.ChunkSize,
-		"expiresAt":     u.ExpiresAt,
-		"expiryDays":    u.ExpiryDays,
+		"uploadId":         u.ID,
+		"name":             u.Name,
+		"size":             u.Size,
+		"status":           u.Status,
+		"receivedParts":    received,
+		"partEncodings":    encodings,
+		"compressionStats": stats,
+		"compressionMode":  u.CompressionMode,
+		"compression":      compressionOffer(u.CompressionMode),
+		"totalParts":       total,
+		"chunkSize":        s.cfg.ChunkSize,
+		"expiresAt":        u.ExpiresAt,
+		"expiryDays":       u.ExpiryDays,
 	}
 	if u.Status == "uploading" && r.URL.Query().Get("peek") != "1" {
 		qs, qerr := s.q.AcquireUpload(id, u.Size)
@@ -409,24 +427,12 @@ func (s *Server) uploadStatus(w http.ResponseWriter, r *http.Request, id string)
 		resp["queue"] = qs
 		s.syncQueue()
 	}
-	resp["compression"] = s.compressionOffer(u.MIME)
-	if encoding, err := s.st.PartEncoding(id); err == nil && encoding != "" {
-		resp["partEncoding"] = encoding
+	if stats.RawParts > 0 && stats.GzipParts > 0 {
+		resp["partEncoding"] = "mixed"
+	} else if len(parts) > 0 {
+		resp["partEncoding"] = parts[0].Encoding
 	}
 	writeJSON(w, 200, resp)
-}
-
-func (s *Server) compressionOffer(mime string) string {
-	if s.cfg.CompressionMode != "auto" {
-		return "none"
-	}
-	mime = strings.ToLower(mime)
-	for _, prefix := range []string{"image/", "audio/", "video/"} {
-		if strings.HasPrefix(mime, prefix) {
-			return "none"
-		}
-	}
-	return "gzip"
 }
 
 func (s *Server) requireUploading(w http.ResponseWriter, id string) *storage.Upload {
@@ -447,21 +453,6 @@ func (s *Server) requireUploading(w http.ResponseWriter, id string) *storage.Upl
 		return nil
 	}
 	return u
-}
-
-func (s *Server) validPartEncoding(w http.ResponseWriter, u *storage.Upload, encoding string) bool {
-	stored, err := s.st.PartEncoding(u.ID)
-	switch {
-	case err != nil:
-		jsonErr(w, "server_error", "could not check part encoding", 500)
-	case stored != "" && stored != encoding:
-		jsonErr(w, "bad_request", "part encoding must match the rest of the upload", 400)
-	case stored == "" && encoding == "gzip" && s.compressionOffer(u.MIME) != "gzip":
-		jsonErr(w, "bad_request", "gzip not enabled for this upload", 400)
-	default:
-		return true
-	}
-	return false
 }
 
 func (s *Server) admitPart(w http.ResponseWriter, id string, partNo int, encoding, expectedTicket string) (expected int64, ticket string, release func()) {
@@ -496,7 +487,7 @@ func (s *Server) admitPart(w http.ResponseWriter, id string, partNo int, encodin
 		writeJSON(w, 202, map[string]any{"queue": qs})
 		return
 	}
-	if !s.validPartEncoding(w, u, encoding) {
+	if !s.validPartEncoding(w, u, partNo, encoding) {
 		return
 	}
 	release = s.q.BeginPart(qs.TicketID)
@@ -714,11 +705,15 @@ func (s *Server) uploadPart(w http.ResponseWriter, r *http.Request, id string, p
 		jsonErr(w, "conflict", "upload slot no longer active", 409)
 		return
 	}
-	if !s.validPartEncoding(w, u, encoding) {
+	if !s.validPartEncoding(w, u, partNo, encoding) {
 		return
 	}
 	// idempotency: if part exists
 	if existing, err := s.st.GetPart(id, partNo); err == nil {
+		if existing.Encoding != encoding {
+			jsonErr(w, "bad_request", "cannot change a stored part's encoding", 400)
+			return
+		}
 		if existing.Checksum == checksum && existing.Size == written {
 			if info, statErr := os.Stat(existing.Path); statErr != nil || info.Size() != existing.StoredSize {
 				jsonErr(w, "corrupt_part", "stored part missing or truncated", 409)
@@ -746,6 +741,7 @@ func (s *Server) uploadPart(w http.ResponseWriter, r *http.Request, id string, p
 		return
 	}
 	if s.tracker != nil {
+		s.tracker.RecordStored(compressionStats([]storage.Part{{Encoding: encoding, Size: written, StoredSize: storedSize}}))
 		receivedBytes := s.st.ReceivedBytes(id)
 		s.q.UpdateUpload(id, receivedBytes)
 		progress := float64(receivedBytes) / float64(u.Size)
@@ -886,9 +882,10 @@ func (s *Server) completeUpload(w http.ResponseWriter, r *http.Request, id strin
 		base = proto + "://" + host
 	}
 	writeJSON(w, 200, map[string]any{
-		"downloadUrl": fmt.Sprintf("%s/d/%s", strings.TrimRight(base, "/"), id),
-		"expiresAt":   u.ExpiresAt,
-		"expiryDays":  u.ExpiryDays,
+		"downloadUrl":      fmt.Sprintf("%s/d/%s", strings.TrimRight(base, "/"), id),
+		"compressionStats": compressionStats(parts),
+		"expiresAt":        u.ExpiresAt,
+		"expiryDays":       u.ExpiryDays,
 	})
 }
 
