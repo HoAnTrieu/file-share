@@ -41,8 +41,9 @@ the host architecture with `uname -m` (`x86_64` is `amd64`, `aarch64` is
   file names, MIME, original size or original SHA-256. They can still observe IP
   addresses, times, ciphertext sizes, part counts, expiry, IDs and download
   activity, and may infer compression from size changes.
-- **Key loss:** the 32-byte key lives only in the share link fragment
-  (`/d/<id>#v1.<secret>`) and never reaches the server, logs or SQLite. **If you
+- **Key loss:** the browser includes the 32-byte secret in the share link fragment
+  (`/d/<id>#v1.<secret>`) and QR code. Upload recovery can temporarily store an
+  encrypted copy in IndexedDB. The app keeps it out of server requests, logs and SQLite. **If you
   lose the key and have no copy, the file cannot be recovered or read.** Anyone
   with the complete link can read the file while the server still serves it.
   Expiry does not revoke copies already downloaded. Treat links and QR codes as
@@ -139,14 +140,15 @@ or upgrade them. Keep the rc.4 volume untouched.
   safe default; there is no longer an "unprotected admin" mode.
 - To enable admin operations, set a strong private `ADMIN_TOKEN` in the container
   environment (do not commit it to compose files or `.env` in version control).
-  Requests must send `Authorization: Bearer <token>`; missing/wrong credentials
-  return 401 and cross-origin API requests are rejected with 403.
+  Send `Authorization: Bearer <token>`; missing/wrong credentials on the admin
+  list return 401. Cross-origin API requests are rejected with 403.
 - `GET /api/admin/uploads` returns metadata only (no file names, keys, manifests
   or token hashes) and is **bounded and paginated**: `limit` defaults to 100 and
   is capped at 200; `offset` is non-negative; invalid values fall back safely.
-- Upload write operations use the per-upload `X-Write-Token` header; the admin
-  bearer can also delete an upload. Tokens are stored hashed by the server and
-  must never be logged or placed in URLs.
+- The uploader can delete its own transfer with `X-Write-Token` even when admin
+  access is disabled. DELETE on an existing transfer returns 403 without either
+  a valid write token or a configured, valid admin bearer. SQLite stores only
+  the write token hash. Protect the admin secret in the process environment.
 
 ### CasaOS data backup and rollback
 

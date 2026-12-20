@@ -40,16 +40,20 @@ A Matrix-pixel file transfer server with mandatory browser end-to-end encryption
   dashboard, plus a Windows desktop GUI. The Windows build serves the same rc.5
   web application and requires fresh rc.5 data.
 
-### Searchable/private boundary and key loss
+### What the server can see and what happens if you lose the key
 
-The decryption key is generated in the browser and placed only in the link fragment
-(`/d/<id>#v1.<secret>`). It is never sent to the server, logged, or stored in a
-query string. **If you lose the key and have no copy of it, the file cannot be
+The browser generates the secret and shares it in the link fragment
+(`/d/<id>#v1.<secret>`) and QR code. During upload, recovery can keep an
+encrypted copy in IndexedDB. The app does not send it to the server or put it
+in logs or query strings. **If you lose the key and have no copy of it, the file cannot be
 recovered or read — not even by the server operator. Lost keys are lost forever.**
 Anyone who has the complete link can read the file while the server still serves it;
 expiry does not revoke copies that were already downloaded. The server can observe
 IP addresses, transfer times, ciphertext sizes, part counts, expiry, IDs and link
 access, and may infer something from size changes, but not file contents or names.
+For uncompressed records the original length can be inferred from the wire length.
+This assumes trusted browser code: a compromised origin could serve modified
+JavaScript that reads the secret or file.
 
 ### HTTPS, browser support and no downgrade
 

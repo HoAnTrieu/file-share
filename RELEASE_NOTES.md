@@ -13,8 +13,9 @@ evidence are required before any release claim.
   access; only localhost/127.0.0.1 loopback is trusted for local tests. Plain HTTP on
   LAN shows HTTPS instructions and does not upload or download. There is no
   automatic fallback to rc.4.
-- **Key loss is permanent**: the key is only in the link fragment
-  (`/d/<id>#v1.<secret>`) and is never sent to the server. If you lose the key and
+- **Key loss is permanent**: the browser shares the key in the link fragment
+  (`/d/<id>#v1.<secret>`) and QR code. Recovery can keep an encrypted copy in
+  IndexedDB during upload. The app never sends it to the server. If you lose the key and
   have no copy, the file cannot be recovered or read. Anyone with the complete link
   can read it while the server still serves it; expiry does not revoke already
   downloaded copies.
@@ -37,7 +38,8 @@ evidence are required before any release claim.
   and deletion are **disabled and return HTTP 403** (no unprotected mode). When
   configured, a Bearer token is required; `GET /api/admin/uploads` is bounded and
   paginated (`limit` default 100, cap 200; non-negative `offset`) and returns only
-  server-observable metadata. Upload write tokens remain in `X-Write-Token`.
+  server-observable metadata. The uploader can still delete its own transfer
+  with `X-Write-Token` regardless of the admin setting.
 - **Packaging/runtime**: local image `hoantrieu/file-transfer-exe:2.0.0-rc.5.0`
   (built locally, unpublished), pinned single BusyBox runtime, UID/GID
   `65532:65532`, `/data`, port 18080, read-only rootfs, `no-new-privileges`, all

@@ -9,6 +9,7 @@ Windows amd64, `go test -count=1 -cover ./internal/httpx ./internal/storage ./in
 | `35442e8` | 73,3% | 74,3% | 77,1% |
 | `d13a686` | 71,2% | 75,1% | 77,1% |
 | `34fc43c` | 74,5% | 78,0% | 77,1% |
+| `344bff4` (Go 1.25, thêm kiểm tra dọn kho) | 74,8% | 75,1% | 77,1% |
 
 Các ca lỗi gồm ghi thiếu byte, hủy request, lỗi SQLite, giải phóng vé, từ chối liệt kê khi thiếu quyền và symlink ở thư mục hoặc tệp. Các ca symlink bị bỏ qua trên Windows do thiếu quyền đã chạy đạt trong `golang:1.24-alpine` trên Linux amd64.
 
