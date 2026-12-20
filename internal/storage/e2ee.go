@@ -260,9 +260,6 @@ func (s *Store) StoredBytes(transferID string) int64 {
 	return n
 }
 
-// ReceivedBytes is kept as an alias for progress reporting/tests.
-func (s *Store) ReceivedBytes(transferID string) int64 { return s.StoredBytes(transferID) }
-
 // CompleteTransfer atomically persists the encrypted manifest, ciphertext
 // total size and strong ETag together with the ready status.
 func (s *Store) CompleteTransfer(id string, manifest []byte, totalSize int64, etag string) error {

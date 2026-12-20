@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"hash"
 	"hash/fnv"
@@ -462,8 +461,4 @@ func quoteETag(hexDigest string) string {
 		return ""
 	}
 	return `"` + hexDigest + `"`
-}
-
-func isNotFound(err error) bool {
-	return errors.Is(err, storage.ErrNotFound)
 }

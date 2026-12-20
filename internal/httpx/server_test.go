@@ -206,7 +206,7 @@ func TestCancelledUploadCannotRejoinWithOldTicket(t *testing.T) {
 	req.Header.Set("X-Upload-Ticket", old)
 	w := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(w, req)
-	if w.Code != 409 || srv.q.Counts().UploadActive != 0 || srv.st.ReceivedBytes(s.id) != 0 {
+	if w.Code != 409 || srv.q.Counts().UploadActive != 0 || srv.st.StoredBytes(s.id) != 0 {
 		t.Fatalf("stale PUT: %d %+v", w.Code, srv.q.Counts())
 	}
 }
@@ -456,7 +456,7 @@ func TestPartsOfOneUploadCanReceiveConcurrently(t *testing.T) {
 	if third() != 204 || second() != 204 || first() != 204 {
 		t.Fatal("concurrent part failed")
 	}
-	if got := srv.st.ReceivedBytes(u.ID); got != 3072 {
+	if got := srv.st.StoredBytes(u.ID); got != 3072 {
 		t.Fatalf("received %d bytes", got)
 	}
 }
@@ -494,7 +494,7 @@ func TestConcurrentPartPublication(t *testing.T) {
 			if got := late(); got != tc.want {
 				t.Fatalf("late part: %d, want %d", got, tc.want)
 			}
-			if got := srv.st.ReceivedBytes(u.ID); got != tc.wantBytes {
+			if got := srv.st.StoredBytes(u.ID); got != tc.wantBytes {
 				t.Fatalf("published %d bytes, want %d", got, tc.wantBytes)
 			}
 			files, err := os.ReadDir(srv.st.BlobDir(u.ID))
@@ -568,7 +568,7 @@ func TestStalledPartRechecksUpload(t *testing.T) {
 				if got, err := os.ReadFile(part.Path); err != nil || !bytes.Equal(got, record) {
 					t.Fatalf("published bytes changed: %v", err)
 				}
-			} else if got := srv.st.ReceivedBytes(u.ID); got != 0 {
+			} else if got := srv.st.StoredBytes(u.ID); got != 0 {
 				t.Errorf("published %d bytes after invalidation", got)
 			}
 			if state != "conflicting retry" && srv.q.Counts().UploadActive != 0 {
