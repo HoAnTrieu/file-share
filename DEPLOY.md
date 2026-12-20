@@ -1,4 +1,9 @@
-# DEPLOY.md - Docker on Ubuntu Server
+# DEPLOY.md - Docker on Ubuntu Server (rc.5 local candidate)
+
+**Local candidate only:** `2.0.0-rc.5.0` is not published to Docker Hub. Build it
+locally from the reviewed `release/2.0.0-rc.5` tree, keep it separate from the
+rc.4 volume, and do not deploy it to production until the release checks and
+large-transfer evidence are complete.
 
 ## 1. Install Docker
 
@@ -15,93 +20,168 @@ sudo usermod -aG docker $USER
 # log out and back in
 ```
 
-## 2. CasaOS on Ubuntu (recommended: pinned image)
+## 2. CasaOS on Ubuntu (rc.5 local build)
 
-This repository's Dockerfile already builds a Linux `amd64`/`arm64` image;
-the container listens on port 18080 and persists SQLite and uploaded parts
-under `/data`. Check the Ubuntu host architecture with `uname -m` (`x86_64`
-is `amd64`, `aarch64` is `arm64`). Run **one** container per data directory.
+This repository's Dockerfile builds a Linux `amd64`/`arm64` image; the container
+listens on port 18080 and persists SQLite and encrypted blobs under `/data`. Check
+the host architecture with `uname -m` (`x86_64` is `amd64`, `aarch64` is
+`arm64`). Run **one** container per data directory.
 
-1. **rc.4.0 is a local development candidate, not a published tag.** Build
-   on the CasaOS host from the reviewed rc.4 source. Use fresh storage:
-   pre-rc.4 databases, links and in-flight uploads are not supported. Do not
-   remove the previous volume. Use a different container name and host port
-   if you are keeping a previous instance running.
+### HTTPS and zero-knowledge boundary
+
+- `e2ee-v1` is mandatory and **HTTPS is required** for every non-loopback browser
+  connection. Only `localhost`/`127.0.0.1` loopback is a trusted secure context
+  for local testing. A plain HTTP request on LAN shows HTTPS instructions and does
+  not upload or download; there is no downgrade to the rc.4 plaintext API.
+- Terminate TLS with your existing reverse proxy or Cloudflare Tunnel and set
+  `PUBLIC_URL` to the public HTTPS origin (for example
+  `https://files.example.com`). Do not expose port 18080 directly to the
+  internet; bind it to `127.0.0.1` when the proxy/tunnel runs on the host.
+- The server, TLS proxy and anyone who obtains a stored blob cannot see plaintext,
+  file names, MIME, original size or original SHA-256. They can still observe IP
+  addresses, times, ciphertext sizes, part counts, expiry, IDs and download
+  activity, and may infer compression from size changes.
+- **Key loss:** the 32-byte key lives only in the share link fragment
+  (`/d/<id>#v1.<secret>`) and never reaches the server, logs or SQLite. **If you
+  lose the key and have no copy, the file cannot be recovered or read.** Anyone
+  with the complete link can read the file while the server still serves it.
+  Expiry does not revoke copies already downloaded. Treat links and QR codes as
+  secrets; do not put them in logs, tickets or analytics.
+- **Browser support:** use a modern browser with Web Crypto, Web Worker and
+  same-origin script support. Streaming downloads larger than 64 MiB require File
+  System Access (`showSaveFilePicker`/`createWritable`, Chromium-based browsers);
+  files up to 64 MiB can use the bounded Blob fallback. `CompressionStream` is
+  optional (`auto` falls back to RAW; `force` reports an error if unavailable).
+  The page checks the secure context and required APIs before creating an upload
+  or reserving a download.
+
+### Fresh rc.5 storage (do not reuse rc.4)
+
+rc.5 uses a new dedicated data directory and **refuses an existing older/rc.4
+database before modifying it**. Links, unfinished uploads and blobs are **not
+migrated**; rc.5 does not open rc.4 volumes for writes, create WAL/blobs in them,
+or upgrade them. Keep the rc.4 volume untouched.
+
+1. **rc.5.0 is a local development candidate, not a published tag.** Build on
+   the CasaOS host's Docker daemon from the reviewed rc.5 source:
 
    ```bash
    cd /path/to/file-share
-   docker build --build-arg VERSION=2.0.0-rc.4.0 -t hoantrieu/file-transfer-exe:2.0.0-rc.4.0 .
-   ```
-2. In CasaOS choose **App Store → Custom Install → Import Compose** (wording
-   may vary by CasaOS version). Paste `docker-compose.casaos.yml`. Use CasaOS's
-   configured `/DATA/AppData` location; if
-   your disks use a different path, edit the bind mount accordingly.
-   A local build must be performed **on the CasaOS host's Docker daemon**;
-   images built in WSL on your PC are not automatically available to CasaOS.
-3. Before starting the app, create a writable data directory on the Ubuntu
-   host (not inside the container):
-
-   ```bash
-   sudo install -d -o 65532 -g 65532 -m 750 /DATA/AppData/transfer-exe-rc4/data
+   docker build --build-arg VERSION=2.0.0-rc.5.0 -t hoantrieu/file-transfer-exe:2.0.0-rc.5.0 .
    ```
 
-4. Install/start in CasaOS, check the container is healthy, then browse to
-   `http://<server-lan-ip>:18080/`. On the host:
+2. In CasaOS choose **App Store → Custom Install → Import Compose** (wording may
+   vary by CasaOS version). Paste `docker-compose.casaos.yml`. Use CasaOS's
+   configured `/DATA/AppData` location; if your disks use a different path, edit
+   the bind mount accordingly. A local build must be performed **on the CasaOS
+   host's Docker daemon**; images built in WSL on your PC are not automatically
+   available to CasaOS.
+
+3. Before starting the app, create a **fresh, writable** rc.5 data directory on
+   the Ubuntu host (not inside the container, and not the rc.4 directory):
 
    ```bash
-   docker ps --filter name=transfer
-   docker logs --tail 50 transfer
+   sudo install -d -o 65532 -g 65532 -m 750 /DATA/AppData/transfer-exe-rc5/data
+   ```
+
+4. Install/start in CasaOS with container name `transfer-rc5`. Check the container
+   is healthy, then open the **HTTPS** address served by your proxy/tunnel. On the
+   host:
+
+   ```bash
+   docker ps --filter name=transfer-rc5
+   docker logs --tail 50 transfer-rc5
    curl -f http://127.0.0.1:18080/api/healthz
    ```
 
-   For a read-only live CLI dashboard from the Ubuntu host (including over
-   SSH), run `docker exec -it transfer /transfer --dashboard`; Ctrl+C closes
-   the dashboard without stopping the server. For a single plain snapshot:
-   `docker exec transfer /transfer --dashboard-once`. The dashboard socket
-   stays inside `/data` and is not reachable through the published HTTP port.
+   The health response reports the exact version, for example
+   `{"status":"ok","version":"2.0.0-rc.5.0"}`. Verify it matches the image you
+   built. Loopback HTTP is only for local checks; browser transfers on LAN need
+   HTTPS.
+
+   For a read-only live CLI dashboard from the Ubuntu host (including over SSH):
+
+   ```bash
+   docker exec -it transfer-rc5 /transfer --dashboard
+   ```
+
+   Ctrl+C closes the dashboard without stopping the server. For a single plain
+   snapshot: `docker exec transfer-rc5 /transfer --dashboard-once`. The dashboard
+   shows `e2ee-v1`, the server-observed wire counters and the fixed compression
+   policy; compression ratio is shown only on the sender because the server sees
+   ciphertext. The dashboard socket stays inside `/data` and is not reachable
+   through the HTTP port.
 
    If port 18080 is occupied, change only the **left** port, e.g.
-   `18090:18080`, and use `http://<server-lan-ip>:18090/`. Set `PUBLIC_URL`
-   to that URL when share links must be reachable from other devices.
+   `127.0.0.1:18090:18080`, and point the HTTPS proxy/tunnel at that port. Set
+   `PUBLIC_URL` to the public HTTPS URL when share links must be reachable from
+   other devices. Never set `PUBLIC_URL` to `http://127.0.0.1`.
 
-In CasaOS Terminal (`/bin/sh`), run `status` once or `dashboard` for a live
-view. Restrict Terminal to trusted administrators: the shell can write `/data`.
-`COMPRESS=auto` (default) keeps only smaller gzip parts. `off` requires raw;
-`force` requires browser gzip and may expand data. Changes affect new uploads
-only. No Cloudflared protocol change is required. Never
-expose port 18080 to the internet directly: uploads can still be held open by
-slow clients. For public access, put an HTTPS reverse proxy with upload body
-timeouts and size limits in front. Restrict the host port to the proxy (e.g.
-`127.0.0.1:18080:18080` for a proxy running on the Ubuntu host), set
-`PUBLIC_URL=https://files.example.com`, and only then set `TRUST_PROXY=1`.
-If the proxy is itself in a container, use a private Docker network instead
-of the host loopback mapping. For LAN-only use, leave `TRUST_PROXY=0` and
-do not port-forward through the router. A tunnel/provider may have its own
-limits for very large downloads; verify with your provider before exposing it.
+   In CasaOS Terminal (`/bin/sh`), run `status` once or `dashboard` for a live
+   view. Restrict Terminal to trusted administrators: the shell can read/write
+   `/data`. `COMPRESS=auto` (default) lets the browser keep only smaller gzip
+   parts inside the encrypted payload; `off` requires raw; `force` requires
+   browser gzip and may expand data. The policy is fixed in the database when an
+   upload is created. No Cloudflared protocol change is required, but the browser
+   must reach the app over HTTPS. For public access, put an HTTPS reverse proxy
+   with upload body timeouts and size limits in front. Restrict the host port to
+   the proxy (e.g. `127.0.0.1:18080:18080` for a proxy on the Ubuntu host), set
+   `PUBLIC_URL=https://files.example.com`, and only then set `TRUST_PROXY=1`. If
+   the proxy is itself in a container, use a private Docker network instead of
+   the host loopback mapping. A tunnel/provider may have its own limits for very
+   large downloads; verify with your provider before exposing it.
+
+### Administrative API and ADMIN_TOKEN
+
+- **When `ADMIN_TOKEN` is empty (the compose default), admin listing and admin
+  deletion are disabled and return HTTP 403.** Setting an empty or forged
+  `Authorization: Bearer` header does not enable them. Empty `ADMIN_TOKEN` is the
+  safe default; there is no longer an "unprotected admin" mode.
+- To enable admin operations, set a strong private `ADMIN_TOKEN` in the container
+  environment (do not commit it to compose files or `.env` in version control).
+  Requests must send `Authorization: Bearer <token>`; missing/wrong credentials
+  return 401 and cross-origin API requests are rejected with 403.
+- `GET /api/admin/uploads` returns metadata only (no file names, keys, manifests
+  or token hashes) and is **bounded and paginated**: `limit` defaults to 100 and
+  is capped at 200; `offset` is non-negative; invalid values fall back safely.
+- Upload write operations use the per-upload `X-Write-Token` header; the admin
+  bearer can also delete an upload. Tokens are stored hashed by the server and
+  must never be logged or placed in URLs.
 
 ### CasaOS data backup and rollback
 
-Stop the app before copying SQLite WAL and part files. For the CasaOS bind
-mount shown above, from the Ubuntu host:
+Stop the app before copying SQLite WAL and encrypted blob files. For the CasaOS
+rc.5 bind mount, from the Ubuntu host:
 
 ```bash
-docker stop transfer
-sudo tar -C /DATA/AppData/transfer-exe-rc4 -czf "$HOME/transfer-backup-$(date +%Y%m%d).tar.gz" data
-docker start transfer
+docker stop transfer-rc5
+sudo tar -C /DATA/AppData/transfer-exe-rc5 -czf "$HOME/transfer-rc5-backup-$(date +%Y%m%d).tar.gz" data
+docker start transfer-rc5
 ```
 
-Store backups somewhere other than the same disk. To restore, stop the app,
-move the existing `data` directory aside, extract the archive into
-`/DATA/AppData/transfer-exe-rc4`, re-apply ownership `65532:65532`, and restart.
-Back up **before** switching image versions or enabling compression; rolling
-back to v1.0.0 with gzip data is not supported.
+Store backups somewhere other than the same disk, and protect backup access:
+backups contain metadata and ciphertext, but download links/keys are still
+needed to read old files and future links are only available while data exists.
+To restore rc.5, stop the app, move the existing rc.5 `data` directory aside,
+extract the archive into `/DATA/AppData/transfer-exe-rc5`, re-apply ownership
+`65532:65532`, and restart.
+
+**Rollback to rc.4:** rc.5 storage is separate and rc.5 never modifies the rc.4
+volume. To return to rc.4, stop `transfer-rc5`, start the rc.4 image/container
+against its **own separate rc.4 volume** (`/DATA/AppData/transfer-exe-rc4/data`
+or `transfer_rc4_data`), and leave the rc.5 volume in place if you may want it
+later. Do not mount the rc.5 volume in rc.4 and do not expect rc.4 links to
+migrate into rc.5; the rc.4 volume remains unchanged/untouched by rc.5. Back up
+both volumes before switching image versions.
 
 ## 3. Publish to Docker Hub (run on your build computer)
 
-Create a public Docker Hub repository named `file-transfer-exe` under your Docker
-Hub account, then sign in with `docker login` (use a scoped access token when
-possible; do not put it in a script or `.env`). From a **reviewed copy of this
-source tree**, run on a Linux Docker/buildx host:
+**Do not publish rc.5.0 from this local candidate.** Publishing is a separate,
+deliberate release step after review and production evidence. Create a public
+Docker Hub repository named `file-transfer-exe` under your Docker Hub account,
+then sign in with `docker login` (use a scoped access token when possible; do not
+put it in a script or `.env`). From a **reviewed copy of this source tree**, run
+on a Linux Docker/buildx host:
 
 ```bash
 docker login
@@ -114,21 +194,18 @@ docker buildx imagetools inspect "hoantrieu/file-transfer-exe:$NEW_VERSION"
 
 The repository's `release.sh` is a separate generic publisher targeting
 `yourname/transfer-exe` and both a version and `latest`; **do not use it for
-the pinned `file-transfer-exe` tag above.** The commands above
-publish `linux/amd64` only and leave `latest` untouched. On Windows with
-Docker Desktop/WSL, run the commands in WSL after enabling a working buildx
-builder; multi-architecture builds may need QEMU/binfmt or a compatible
-builder. For one architecture, set `PLATFORMS=linux/amd64` (or
-`linux/arm64`). Use the pinned version tag in CasaOS, **not** `latest`, so
-updates are deliberate; change the tag and recreate the container after a
-backup. Publishing also makes the bundled web assets available in the public
-image; inspect licensing before distribution.
+the pinned `file-transfer-exe` tag above.** The commands above publish
+`linux/amd64` only and leave `latest` untouched. On Windows with Docker
+Desktop/WSL, run the commands in WSL after enabling a working buildx builder;
+multi-architecture builds may need QEMU/binfmt or a compatible builder. Use the
+pinned version tag in CasaOS, **not** `latest`, so updates are deliberate. Check
+licensing and security review before distribution.
 
-Alternatively, publish to GHCR as `ghcr.io/<owner>/transfer-exe:<version>`
-using `docker buildx build --platform linux/amd64,linux/arm64 --tag ... --push .`
-after authenticating with a package-scoped GitHub token. Make the package
-public (or configure CasaOS pull credentials). Docker Hub is the path
-supported by the supplied `release.sh`.
+Alternatively, publish to GHCR as `ghcr.io/<owner>/transfer-exe:<version>` using
+`docker buildx build --platform linux/amd64,linux/arm64 --tag ... --push .`
+after authenticating with a package-scoped GitHub token. Make the package public
+(or configure CasaOS pull credentials). Docker Hub is the path supported by the
+supplied `release.sh`.
 
 ## 4. Deploy without CasaOS
 
@@ -143,50 +220,59 @@ Or build locally:
 
 ```bash
 git clone <repo> transfer && cd transfer
-docker compose up -d
+docker compose up -d --build
 ```
 
-The homelab compose file runs non-root UID 65532, read-only root filesystem,
-`no-new-privileges`, a 256 MB memory limit, the binary healthcheck, and
-`restart: unless-stopped`. Set `PUBLIC_URL` so share links use the address
-clients actually use.
+The homelab/local compose files use container name `transfer-rc5`, a **fresh
+`transfer_rc5_data` volume**, non-root UID/GID `65532:65532`, read-only root
+filesystem, `no-new-privileges`, dropped capabilities, a 256 MB memory limit,
+256 pids, the binary healthcheck, and `restart: unless-stopped`. Pin the
+`2.0.0-rc.5.0` tag; a local build defaults to the same version.
 
-Open `http://<server-ip>:18080`. Uploaders choose a 1, 3 or 7 day expiry.
+For local loopback testing, `http://localhost:8080` is a trusted secure context.
+For any other device/LAN, put an HTTPS reverse proxy or tunnel in front and open
+the HTTPS URL. Plain HTTP on LAN only shows instructions; it does not transfer.
 Set `PUBLIC_URL=https://files.example.com` in the compose environment when
-running behind a proxy so share links are right.
+running behind a proxy so share links are correct.
 
 Both queue lanes default to one active transfer. Set `MAX_UPLOADS` and
-`MAX_DOWNLOADS` to `1`-`4` in the compose environment if the server has
-capacity for more.
+`MAX_DOWNLOADS` to `1`-`4` in the compose environment if the server has capacity
+for more.
 
-The BusyBox image runs as UID `65532` without a package manager.
-The container healthcheck executes `/transfer -healthcheck`, not
-`curl`/`wget`.
+The pinned BusyBox image runs as UID `65532` without a package manager. The
+container healthcheck executes `/transfer -healthcheck`, not `curl`/`wget`. The
+healthcheck verifies `/api/healthz`; the release check additionally asserts that
+the reported version is `2.0.0-rc.5.0`.
 
 Cleanup runs at container startup and every 30 minutes: expired transfers,
-incomplete uploads idle for 24 hours, orphan files, and old temp files. An
-upload is rejected with HTTP 507 if free space is below file size + 200 MB.
+incomplete uploads idle for 24 hours, orphan files, and old temp files. Uploads
+and writes reserve bounded space and keep `FreeSpaceReserve` (200 MB); an upload
+is rejected with HTTP 507 if there is insufficient space, and failed writes never
+commit partial blobs.
 
 ### Bind mounts
 
-A named volume gets the correct ownership automatically. If you bind-mount a
-host directory instead, make it writable by UID 65532:
+A named volume gets the correct ownership automatically. If you bind-mount a host
+directory instead, make it writable by UID 65532:
 
 ```bash
-sudo mkdir -p /srv/transfer/data
-sudo chown -R 65532:65532 /srv/transfer/data
+sudo mkdir -p /srv/transfer-rc5/data
+sudo chown -R 65532:65532 /srv/transfer-rc5/data
 ```
+
+Never point rc.5 at an rc.4/pre-rc.5 data directory: it is not migrated and is
+refused before modifications.
 
 ## 5. Firewall (Ubuntu)
 
 ```bash
-sudo ufw allow 18080/tcp
+sudo ufw allow 443/tcp
 sudo ufw reload
 sudo ufw status
 ```
 
-Only expose the port directly on a trusted LAN. For the public internet put a
-TLS proxy in front and close 18080:
+Only expose the port directly on a trusted LAN when testing. For real browser use
+put a TLS proxy or tunnel in front and close 18080:
 
 ```bash
 sudo ufw delete allow 18080/tcp
@@ -195,62 +281,28 @@ sudo ufw allow 443/tcp
 
 ## 6. WSL2 / Windows LAN access
 
-WSL2 is behind NAT. Docker's `-p 18080:18080` publishes the port inside WSL,
-and Windows localhost forwarding makes `http://127.0.0.1:18080` work, but LAN
-devices still cannot reach the WSL IP. Add a Windows portproxy to the current
-WSL IP and a private-network firewall rule, or enable
-`networkingMode=mirrored` in `.wslconfig` and restart WSL.
+WSL2 is behind NAT. Docker's `-p 18080:18080` publishes the port inside WSL, and
+Windows localhost forwarding makes `http://127.0.0.1:18080` work, but LAN devices
+still cannot reach the WSL IP. Add a Windows portproxy to the current WSL IP and
+a private-network firewall rule, or enable `networkingMode=mirrored` in
+`.wslconfig` and restart WSL. For LAN/remote browser access, prefer a TLS proxy or
+Cloudflare Tunnel on the host; plain HTTP on LAN is blocked by rc.5's secure
+context requirement (loopback `localhost` remains usable for tests).
 
-Tested portproxy steps (elevated PowerShell). Example uses Windows LAN IP
-`<windows-lan-ip>` and host port `18090`:
+## 7. Reverse proxy (nginx) and HTTPS
 
-```powershell
-# remove old/stale rules, especially old 8080 targets
-netsh interface portproxy show all
-netsh interface portproxy delete v4tov4 listenaddress=0.0.0.0 listenport=8080
-
-# current WSL IP (run: wsl hostname -I) - changes after a WSL restart
-netsh interface portproxy add v4tov4 listenaddress=0.0.0.0 listenport=18090 connectaddress=<WSL_IP> connectport=18090
-
-# private network only
-netsh advfirewall firewall add rule name="TRANSFER.EXE 18090" dir=in action=allow protocol=TCP localport=18090 profile=private
-```
-
-Start the container with `PORT=18090` and set the share-link base URL
-to the Windows LAN address, not localhost:
-
-```bash
-export DOCKERHUB_USER=yourname PORT=18090 PUBLIC_URL=http://<windows-lan-ip>:18090
-docker compose -f docker-compose.homelab.yml up -d
-```
-
-If Windows classifies the Ethernet adapter as Public, either set it to Private
-(`Set-NetConnectionProfile -InterfaceAlias Ethernet -NetworkCategory Private`)
-or use a LAN-scoped rule. Re-run the portproxy after WSL restarts because the
-WSL IP changes.
-
-Verify through the Windows LAN IP, not localhost:
-
-```powershell
-curl http://<windows-lan-ip>:18090/api/healthz
-# {"status":"ok","version":"..."}
-```
-
-The download page returned in a share URL must use the same address, which is
-why `PUBLIC_URL` is set to the LAN address above.
-
-## 7. Reverse proxy (nginx)
-
-Chunk uploads are 4 MB, so the body limit only needs to be a little larger.
-The important parts are `client_max_body_size` and long read timeouts for
-large downloads.
+Terminate TLS in nginx (or Caddy/Cloudflare Tunnel). Encrypted parts are up to
+`4 MiB + 64 KiB + 29` bytes, so the body limit only needs to be a little larger.
+Keep long timeouts for large ciphertext downloads.
 
 ```nginx
 server {
     listen 443 ssl http2;
     server_name files.example.com;
+    ssl_certificate /etc/letsencrypt/live/files.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/files.example.com/privkey.pem;
 
-    client_max_body_size 8m;          # one 4 MB chunk + headers
+    client_max_body_size 8m;          # one ~4.26 MB encrypted part + headers
     client_body_timeout 60s;
     proxy_send_timeout 300s;          # slow upstream uploads must not hold a part lock indefinitely
     send_timeout 3600s;               # multi-GB downloads
@@ -270,69 +322,80 @@ server {
 }
 ```
 
-The app itself now sets a 5-minute absolute deadline on each part-upload
-request body. Upload clients on extremely slow connections may need to retry;
-keep a reverse proxy for additional protection. `ADMIN_TOKEN` is recommended
-for admin operations; cross-origin DELETE is disallowed by the app. This is
-defense in depth, not authentication: clients without an `Origin` header that
-know an upload ID can still issue DELETE while `ADMIN_TOKEN` is empty.
-
 Then set `TRUST_PROXY=1` for the container. Leave it `0` when the port is
 exposed directly, otherwise clients can spoof `X-Forwarded-For`.
 
 Caddy equivalent: `reverse_proxy 127.0.0.1:18080` already forwards
-`X-Forwarded-For`; add `request_body { max_size 8MB }` if you want a hard cap.
+`X-Forwarded-For`; add `request_body { max_size 8MB }` if you want a hard cap and
+configure TLS for your hostname.
 
-Cloudflare Tunnel:
+Cloudflare Tunnel (keep your existing setup; no protocol change):
 
 ```bash
 cloudflared tunnel --url http://localhost:18080
 ```
 
-Keep chunks at 4 MB - well under Cloudflare's free-plan 100 MB request-body
+Keep parts at 4 MiB - well under Cloudflare's free-plan 100 MB request-body
 limit. Keep the 3600 s proxy read/send timeouts for multi-GB downloads; the
 waiting queue itself uses 2.5 s polling and does not need websockets.
+
+`ADMIN_TOKEN` is recommended whenever admin APIs are needed and is **disabled
+when empty (HTTP 403)**. Cross-origin API requests are rejected by the app.
+Requests without an `Origin` header (for example curl/API clients) still need the
+correct capability header (`X-Write-Token`, `X-Download-Resume` ticket or admin
+Bearer); there is no unauthenticated admin path. This is defense in depth, not a
+replacement for TLS and network policy.
 
 ## 8. Update
 
 ```bash
 cd transfer
 git pull
-docker compose build && docker compose up -d
-# or, for the published image:
+docker compose build && docker compose up -d --build
+# or, for a published image:
 docker compose -f docker-compose.homelab.yml pull
 docker compose -f docker-compose.homelab.yml up -d
 ```
 
+Use a fresh rc.5 volume when moving from rc.4; never point rc.5 at the rc.4
+volume. Verify `/api/healthz` reports the exact expected version after updating.
+
 ## 9. Backup (Docker named volume)
 
 For `docker-compose.homelab.yml` or `docker-compose.yml`, data lives in the
-Compose project's `transfer_rc4_data` volume (usually `<project>_transfer_rc4_data`);
-find its exact name with `docker volume ls`. **Stop** the container first so
-SQLite WAL and blobs are consistent. Use a
+Compose project's `transfer_rc5_data` volume (usually
+`<project>_transfer_rc5_data`); find its exact name with `docker volume ls`.
+**Stop** the container first so SQLite WAL and blobs are consistent. Use a
 helper container, replacing `VOLUME_NAME` with the actual volume name:
 
 ```bash
-docker stop transfer
+docker stop transfer-rc5
 docker run --rm -v VOLUME_NAME:/data:ro -v "$(pwd)":/backup busybox \
-  tar czf /backup/transfer-backup.tar.gz -C /data .
-docker start transfer
+  tar czf /backup/transfer-rc5-backup.tar.gz -C /data .
+docker start transfer-rc5
 ```
 
 Restore by extracting into the volume:
 
 ```bash
-docker stop transfer
+docker stop transfer-rc5
 docker run --rm -v VOLUME_NAME:/data -v "$(pwd)":/backup busybox \
-  tar xzf /backup/transfer-backup.tar.gz -C /data
-docker start transfer
+  tar xzf /backup/transfer-rc5-backup.tar.gz -C /data
+docker start transfer-rc5
 ```
+
+Keep rc.5 and rc.4 backups separate. Back up the rc.4 volume before any attempt
+to switch; rc.5 never modifies rc.4 storage.
 
 ## 10. Notes
 
-- Runs as non-root UID 65532 with BusyBox `/bin/sh` and no package manager.
-- Healthcheck: `GET /api/healthz` via `/transfer -healthcheck`.
+- Runs as non-root UID/GID 65532 with pinned BusyBox `/bin/sh` and no package manager.
+- Healthcheck: `GET /api/healthz` via `/transfer -healthcheck`; version is
+  reported as `2.0.0-rc.5.0` for this candidate.
 - `restart: unless-stopped`.
-- `ADMIN_TOKEN` enables `DELETE /api/uploads/{id}` and
-  `GET /api/admin/uploads`.
+- `ADMIN_TOKEN` empty disables admin APIs with HTTP 403; when set, use
+  `Authorization: Bearer <token>`. `GET /api/admin/uploads` is bounded (default
+  100, max 200) and metadata-only.
 - Exactly one app instance per data volume. SQLite WAL is not multi-writer.
+- No migration from rc.4 data, no plaintext fallback, and no production claim
+  until large-transfer/security verification is complete.

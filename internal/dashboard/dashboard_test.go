@@ -13,16 +13,24 @@ import (
 	"transfer/internal/status"
 )
 
-func TestRenderCompression(t *testing.T) {
-	snap := status.Snapshot{CompressionMode: "force"}
-	if got := Render(snap, false); !strings.Contains(got, "saved=0") || strings.Contains(got, "NaN") {
-		t.Fatal(got)
+func TestRenderEncryptedDashboard(t *testing.T) {
+	snap := status.Snapshot{
+		CompressionMode: "force",
+		Stored: status.CompressionStats{
+			GzipParts: 1, OriginalBytes: 10, StoredBytes: 30,
+		},
 	}
-	snap.Stored = status.CompressionStats{GzipParts: 1, OriginalBytes: 10, StoredBytes: 30}
 	got := Render(snap, false)
-	for _, want := range []string{"force", "raw=0", "gzip=1", "original=10", "stored=30", "saved=-20"} {
+	for _, want := range []string{"e2ee-v1", "policy=force", "compression ratio shown on sender only"} {
 		if !strings.Contains(got, want) {
 			t.Fatal(got)
+		}
+	}
+	// The server only sees ciphertext: it must not claim compression savings,
+	// original bytes, or raw/gzip part counts that it cannot observe.
+	for _, bad := range []string{"saved=", "raw=", "gzip=", "original=", "stored=", "NaN"} {
+		if strings.Contains(got, bad) {
+			t.Fatalf("dashboard contains unobservable metric %q:\n%s", bad, got)
 		}
 	}
 }

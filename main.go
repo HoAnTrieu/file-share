@@ -154,7 +154,7 @@ func main() {
 		log.Fatal(err)
 	}
 	defer closeDash()
-	log.Printf("transfer listening on http://%s", cfg.Listen)
+	log.Printf("transfer %s (e2ee-v1) listening on http://%s", cfg.Version, cfg.Listen)
 	log.Printf("data dir: %s", cfg.DataDir)
 	if cfg.BaseURL != "" {
 		log.Printf("base url: %s", cfg.BaseURL)

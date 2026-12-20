@@ -1,11 +1,64 @@
-# TRANSFER.EXE 2.0.0-rc.4.0 (local candidate, unpublished)
+# TRANSFER.EXE 2.0.0-rc.5.0 (local candidate, unpublished)
+
+**Do not publish or deploy yet.** This is a local-only release candidate on branch
+`release/2.0.0-rc.5`; no Docker image has been pushed and no production host,
+container or volume has been changed. Independent security review and large-file
+evidence are required before any release claim.
+
+- **Mandatory browser E2EE (`e2ee-v1`)**: AES-256-GCM + HKDF-SHA-256 per upload,
+  authenticated encrypted manifest, immutable ciphertext blobs, strong ciphertext
+  ETag, and no downgrade path to the rc.4 plaintext contract. The server never
+  receives the key, original filename/MIME/size/hash or plaintext content.
+- **HTTPS or loopback secure context required**: HTTPS is required for non-loopback
+  access; only localhost/127.0.0.1 loopback is trusted for local tests. Plain HTTP on
+  LAN shows HTTPS instructions and does not upload or download. There is no
+  automatic fallback to rc.4.
+- **Key loss is permanent**: the key is only in the link fragment
+  (`/d/<id>#v1.<secret>`) and is never sent to the server. If you lose the key and
+  have no copy, the file cannot be recovered or read. Anyone with the complete link
+  can read it while the server still serves it; expiry does not revoke already
+  downloaded copies.
+- **Browser support**: requires a secure context, Web Crypto and Web Worker.
+  Downloads up to 10 GiB stream through File System Access
+  (`showSaveFilePicker`/`createWritable`, Chromium-based browsers); files up to
+  64 MiB can use the bounded Blob fallback. `CompressionStream` is optional (`auto`
+  falls back to RAW; `force` reports an error when unavailable). Old browsers or
+  plain HTTP LAN are refused with a clear message before transfer.
+- **Fresh rc.5 storage only**: use the new volume `transfer_rc5_data` or CasaOS
+  directory `/DATA/AppData/transfer-exe-rc5/data`. Older/pre-rc.5 and rc.4
+  databases are **not migrated**: rc.5 refuses an existing non-rc.5 database before
+  modifying it and does not touch old volumes. Old links and unfinished uploads are
+  not transferred.
+- **Rollback to rc.4 on a separate volume**: rc.5 uses its own storage and never
+  modifies the rc.4 volume. To roll back, stop rc.5 and start the rc.4 image with
+  its own separate rc.4 volume; leave the rc.4 volume untouched/unchanged and do
+  not mount the rc.5 volume in rc.4. Back up each volume separately.
+- **Admin policy**: with `ADMIN_TOKEN` empty (the compose default), admin listing
+  and deletion are **disabled and return HTTP 403** (no unprotected mode). When
+  configured, a Bearer token is required; `GET /api/admin/uploads` is bounded and
+  paginated (`limit` default 100, cap 200; non-negative `offset`) and returns only
+  server-observable metadata. Upload write tokens remain in `X-Write-Token`.
+- **Packaging/runtime**: local image `hoantrieu/file-transfer-exe:2.0.0-rc.5.0`
+  (built locally, unpublished), pinned single BusyBox runtime, UID/GID
+  `65532:65532`, `/data`, port 18080, read-only rootfs, `no-new-privileges`, all
+  capabilities dropped, 256 MiB memory limit and 256 pids. Linux dashboard shows
+  `e2ee-v1`, wire counters and fixed policy; compression ratio is shown on the
+  sender only because the server stores ciphertext. Health reports version
+  `2.0.0-rc.5.0`.
+- **Checks**: release checks cover old-config detection, health/version, bounded
+  runtime, old-volume refusal, encrypted traffic/storage/logs, restart persistence,
+  disabled/bounded admin, Compose config and disposable local Docker. Large 10 GiB
+  measurements, soak/RAM results and full-branch verification are tracked
+  separately; they are not claimed by this note as production readiness.
+
+# TRANSFER.EXE 2.0.0-rc.4.0 (historical local candidate, unpublished)
 
 - Use fresh development storage. No pre-rc.4 migration. Old volumes and release tags are separate.
 - Per-part client gzip on every file type: `auto` (default), `off`, `force`. FORCE can expand data and requires browser compression support.
 - Mixed RAW/GZIP resume, original-byte SHA-256 and Range, committed savings in the browser and Linux dashboard.
 - Non-root BusyBox shell with `status` and `dashboard`. No Cloudflared changes or claims of improved Tunnel throughput.
 
-# TRANSFER.EXE v2.0.0-rc.1 (prerelease)
+# TRANSFER.EXE v2.0.0-rc.1 (historical prerelease)
 
 This prerelease is built from the reviewed working tree after the v1.0.0 release. It includes a Windows x64 GUI archive and a separately published Linux/amd64 Docker image:
 

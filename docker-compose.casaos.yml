@@ -1,27 +1,29 @@
-# Local rc.4 candidate: build this tag on the CasaOS host before importing.
-# Use a fresh directory, not the rc.3 database. See DEPLOY.md.
+# Local rc.5 candidate: build this tag on the CasaOS host before importing.
+# Use fresh rc.5 storage in a new directory; older data is not migrated. See DEPLOY.md.
 services:
   transfer:
-    image: hoantrieu/file-transfer-exe:2.0.0-rc.4.0
-    container_name: transfer
+    image: hoantrieu/file-transfer-exe:2.0.0-rc.5.0
+    container_name: transfer-rc5
     restart: unless-stopped
     read_only: true
     user: "65532:65532"
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
     mem_limit: 256m
     pids_limit: 256
     ports:
-      - "18080:18080" # LAN access; bind 127.0.0.1:18080:18080 for a host proxy
+      - "18080:18080" # requires HTTPS reverse proxy/tunnel; bind 127.0.0.1:18080:18080 for a host proxy
     volumes:
-      - /DATA/AppData/transfer-exe-rc4/data:/data
+      - /DATA/AppData/transfer-exe-rc5/data:/data
     environment:
-      ADMIN_TOKEN: "" # set a strong private token to protect admin and deletion APIs
-      PUBLIC_URL: "" # e.g. https://files.example.com when behind a proxy
+      ADMIN_TOKEN: "" # empty disables admin listing/deletion (403); set a strong private token to enable
+      PUBLIC_URL: "" # HTTPS base URL, e.g. https://files.example.com behind a proxy/tunnel
       TRUST_PROXY: "0" # set to 1 ONLY when access is limited to your trusted proxy
       MAX_UPLOADS: "1"
       MAX_DOWNLOADS: "1"
-      COMPRESS: "auto" # off, auto or force
+      COMPRESS: "auto" # off, auto or force; fixed per upload at creation
       HEALTHCHECK_URL: http://127.0.0.1:18080/api/healthz
     healthcheck:
       test: ["CMD", "/transfer", "-healthcheck"]

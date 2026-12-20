@@ -1,5 +1,5 @@
 #!/bin/sh
-# Isolated container only. No bind mounts, host port or production data.
+# Isolated container only. No host bind mounts, host port published, or production data.
 set -eu
 volume=$(docker volume create)
 cid=''
@@ -8,8 +8,8 @@ cleanup() {
     docker volume rm "$volume" >/dev/null
 }
 trap cleanup EXIT
-cid=$(docker run -d --memory 256m --read-only --security-opt=no-new-privileges \
-    -v "$volume:/data" "${1:?supply an image}")
+cid=$(docker run -d --memory 256m --pids-limit 256 --read-only --security-opt=no-new-privileges \
+    --cap-drop ALL -v "$volume:/data" "${1:?supply an image}")
 ready() {
     for i in $(seq 1 30); do
         if docker exec "$cid" /transfer -healthcheck >/dev/null 2>&1; then return 0; fi
@@ -34,5 +34,6 @@ docker exec "$cid" /transfer -healthcheck
 docker restart "$cid" >/dev/null
 ready
 docker exec "$cid" /bin/sh -c 'test -f /data/check'
-docker exec "$cid" status | grep COMPRESS
-echo 'CasaOS shell, shortcuts, restart OK'
+docker exec "$cid" status | grep -q 'e2ee-v1'
+docker exec "$cid" status | grep -q 'TRANSFER.EXE'
+echo 'CasaOS rc.5 shell, shortcuts, restart persistence OK'

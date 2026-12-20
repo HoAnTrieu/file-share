@@ -149,16 +149,15 @@ func Render(s status.Snapshot, color bool) string {
 		state = "ERROR: " + safe(s.ServerError, 80)
 	}
 	var out strings.Builder
-	fmt.Fprintf(&out, "%s  [%s]\n", green("TRANSFER.EXE  //  LINUX"), state)
+	fmt.Fprintf(&out, "%s  e2ee-v1  [%s]\n", green("TRANSFER.EXE  //  LINUX"), state)
 	fmt.Fprintln(&out, "────────────────────────────────────────────────")
 	fmt.Fprintf(&out, "UP   active %d  waiting %d     DOWN active %d  waiting %d\n",
 		s.UploadActive, s.UploadWaiting, s.DownloadActive, s.DownloadWaiting)
 	fmt.Fprintf(&out, "UPLOAD   %s\nDOWNLOAD %s\n", progress(s.UploadName, s.UploadProgress), progress(s.DownloadName, s.DownloadProgress))
 	m := s.Metrics
-	c := s.Stored
-	fmt.Fprintf(&out, "COMPRESS %s since start  raw=%d gzip=%d  original=%d stored=%d saved=%d B\n", safe(s.CompressionMode, 12), c.RawParts, c.GzipParts, c.OriginalBytes, c.StoredBytes, c.OriginalBytes-c.StoredBytes)
+	fmt.Fprintf(&out, "ENCRYPT e2ee-v1  policy=%s  compression ratio shown on sender only\n", safe(s.CompressionMode, 12))
 	fmt.Fprintf(&out, "UPTIME %s  heap %d KiB  goroutines %d  SQLite/WAL %d/%d KiB\n", time.Duration(s.UptimeSec)*time.Second, s.HeapBytes/1024, s.Goroutines, s.DBBytes/1024, s.WALBytes/1024)
-	fmt.Fprintf(&out, "BYTES original/wire  UP %d/%d  DOWN %d/%d  retries %d  interrupted %d\n", m.UploadOriginal, m.UploadWire, m.DownloadOriginal, m.DownloadWire, m.Retries, m.Interrupted)
+	fmt.Fprintf(&out, "BYTES wire  UP %d  DOWN %d  retries %d  interrupted %d\n", m.UploadWire, m.DownloadWire, m.Retries, m.Interrupted)
 	fmt.Fprintf(&out, "TOTAL ms  queue %d  write %d  verify %d  cleanup %d (%d runs)\n", m.QueueNS/1e6, m.WriteNS/1e6, m.VerifyNS/1e6, m.CleanupNS/1e6, m.Cleanups)
 	fmt.Fprintf(&out, "HTTP ms  body read %d  response write %d  upload timeouts %d\n", m.ReceiveNS/1e6, m.SendNS/1e6, m.UploadTimeouts)
 	if len(s.URLs) > 0 {
@@ -169,7 +168,7 @@ func Render(s status.Snapshot, color bool) string {
 	for _, line := range s.LogLines {
 		fmt.Fprintf(&out, "  %s\n", safe(line, 120))
 	}
-	fmt.Fprintln(&out, "Dashboard is read-only; server logs: docker logs transfer")
+	fmt.Fprintln(&out, "Dashboard is read-only; server logs: docker logs transfer-rc5")
 	return out.String()
 }
 
