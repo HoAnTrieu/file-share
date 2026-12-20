@@ -39,6 +39,15 @@ func (st *downloadStreamState) onBytes(sent, n int64, writeDur time.Duration) {
 	}
 }
 
+func setCiphertextHeaders(w http.ResponseWriter, target *downloadTarget, length int64) {
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Cache-Control", "private, no-store, no-transform")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Accept-Ranges", "bytes")
+	w.Header().Set("ETag", target.etag)
+	w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
+}
+
 func (s *Server) streamDownload(w http.ResponseWriter, r *http.Request, target *downloadTarget, spec downloadSpec, admission *downloadAdmission) {
 	controller := http.NewResponseController(w)
 	refreshDeadline := func() { _ = controller.SetWriteDeadline(time.Now().Add(60 * time.Second)) }
@@ -66,17 +75,11 @@ func (s *Server) streamDownload(w http.ResponseWriter, r *http.Request, target *
 		s.syncQueue()
 	}()
 
-	etag := target.etag
-	id := target.u.ID
-	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Cache-Control", "private, no-store, no-transform")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Accept-Ranges", "bytes")
-	w.Header().Set("ETag", etag)
+	setCiphertextHeaders(w, target, state.length)
 	if admission.remainingRetries > 0 && (spec.resume || spec.token == "new" && !spec.ranged) {
 		next := newResumeToken()
 		w.Header().Set("X-Download-Resume", next)
-		s.resumes.save(next, id, etag, spec.start, admission.remainingRetries)
+		s.resumes.save(next, target.u.ID, target.etag, spec.start, admission.remainingRetries)
 	}
 	if s.tracker != nil {
 		s.tracker.SetDownload("encrypted transfer", 0, "")
@@ -101,7 +104,6 @@ func (s *Server) streamDownload(w http.ResponseWriter, r *http.Request, target *
 	if spec.ranged {
 		statusCode = 206
 	}
-	w.Header().Set("Content-Length", strconv.FormatInt(state.length, 10))
 	if spec.ranged {
 		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", spec.start, spec.end, target.u.Size))
 	}

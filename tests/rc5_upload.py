@@ -556,6 +556,33 @@ async def test_full_upload(browser, base: str) -> None:
     print("ok full encrypted upload, two reads, link/QR warning, no request/storage/log leaks")
 
 
+async def test_complete_queue_conflict(browser, base):
+    ctx = await browser.new_context()
+    page = await ctx.new_page()
+    attempts = []
+
+    async def complete(route):
+        attempts.append(route.request.post_data_buffer)
+        if len(attempts) == 1:
+            await route.fulfill(status=409, json={"error": {
+                "code": "upload_waiting", "message": "upload is waiting in queue"}})
+        else:
+            await route.continue_()
+
+    try:
+        await page.route("**/api/uploads/*/complete", complete)
+        await page.goto(base)
+        data = det(1024, 54)
+        await select_file(page, "queue.bin", "application/octet-stream", data)
+        await page.click("#uploadBtn")
+        link = await wait_share(page, timeout=10000)
+        assert len(attempts) == 2 and attempts[0] == attempts[1]
+        decrypt_link(base, link, data)
+    finally:
+        await ctx.close()
+    print("ok Complete queue conflict preserves session and encrypted manifest")
+
+
 async def test_retry_bodies_and_complete_ack(browser, base: str) -> None:
     data = det(PART // 2, 41) + compressible(1024, 42)
     filename = "retry-secret-name.bin"
@@ -1523,6 +1550,7 @@ async def main() -> None:
             try:
                 with server(exe) as base:
                     await test_full_upload(browser, base)
+                    await test_complete_queue_conflict(browser, base)
                     await test_retry_bodies_and_complete_ack(browser, base)
                     await test_recover_after_put_tab_close(browser, base)
                     await test_recover_after_complete_ack_lost(browser, base)

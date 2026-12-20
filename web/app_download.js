@@ -735,12 +735,17 @@ async function streamAndDecrypt({ manifest, info, worker, sink }) {
           try { response.body?.cancel?.(); } catch (e) {}
           throw new Error("rate_limited");
         }
+        // HTTP/2 and streaming proxies can omit Content-Length. The authenticated
+        // manifest still bounds every record and the verified total at EOF.
+        const length = response.headers.get("Content-Length");
+        if (length !== null && length !== String(info.size - verifiedOffset)) {
+          throw new Error("invalid_response");
+        }
         if (!mustResume) {
           if (response.status !== 200 ||
               response.headers.get("Content-Range") ||
               response.headers.get("ETag") !== info.etag ||
-              response.headers.get("Content-Encoding") ||
-              response.headers.get("Content-Length") !== String(info.size)) {
+              response.headers.get("Content-Encoding")) {
             try { response.body?.cancel?.(); } catch (e) {}
             throw new Error("invalid_response");
           }
@@ -749,8 +754,7 @@ async function streamAndDecrypt({ manifest, info, worker, sink }) {
           if (response.status !== 206 ||
               response.headers.get("Content-Range") !== wantRange ||
               response.headers.get("ETag") !== info.etag ||
-              response.headers.get("Content-Encoding") ||
-              response.headers.get("Content-Length") !== String(info.size - verifiedOffset)) {
+              response.headers.get("Content-Encoding")) {
             try { response.body?.cancel?.(); } catch (e) {}
             throw new Error("invalid_response");
           }

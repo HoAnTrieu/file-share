@@ -822,6 +822,10 @@ class FixtureServer:
                 out_body = gzip.compress(out_body, mtime=0)
                 out_headers["Content-Encoding"] = "gzip"
                 out_headers["Content-Length"] = str(len(out_body))
+            if action.get("omit_length"):
+                del out_headers["Content-Length"]
+                out_headers["Connection"] = "close"
+                handler.close_connection = True
             log_entry = {
                 "id": tr.id,
                 "method": method,
@@ -1766,6 +1770,21 @@ async def test_queue_wait_ui_compatibility(browser, fixture):
     print("ok existing queue UI/title/selectors work with encrypted download")
 
 
+async def test_proxy_without_length(browser, fixture):
+    data = det(32000, 101)
+    tr = fixture.make_transfer(name="proxy.bin", data=data)
+    tr.stream_actions = [{"omit_length": True, "drop": 10}, {"omit_length": True}]
+    ctx, page, _, errors = await open_opfs_page(browser, fixture, tr)
+    try:
+        await run_opfs_download(page)
+        assert [r["status"] for r in stream_logs(fixture, tr.id)] == [200, 206]
+        assert await opfs_read(page) == data
+        assert not errors, errors
+    finally:
+        await ctx.close()
+    print("ok proxy omitted Content-Length, truncated 200 resumed with 206")
+
+
 async def test_retry_header_marked_on_first_retry(browser, fixture):
     original = det(30_000, 1717)
     tr = fixture.make_transfer(name="retry-marked.bin", data=original)
@@ -1992,6 +2011,7 @@ async def main() -> None:
                     test_missing_or_downgraded_api,
                     test_queue_wait_ui_compatibility,
                     test_retry_header_marked_on_first_retry,
+                    test_proxy_without_length,
                     test_proxy_gzip_json_and_strict_ciphertext_encoding,
                     test_metadata_transport_errors_distinct_from_damage,
                 ]

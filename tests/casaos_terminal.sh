@@ -8,7 +8,7 @@ cleanup() {
     docker volume rm "$volume" >/dev/null
 }
 trap cleanup EXIT
-cid=$(docker run -d --memory 256m --pids-limit 256 --read-only --security-opt=no-new-privileges \
+cid=$(docker run -d --memory 256m --memory-swap 256m --pids-limit 256 --read-only --security-opt=no-new-privileges \
     --cap-drop ALL -v "$volume:/data" "${1:?supply an image}")
 ready() {
     for i in $(seq 1 30); do

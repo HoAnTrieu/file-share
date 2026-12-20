@@ -42,6 +42,40 @@ func (shortIOWriter) Write(p []byte) (int, error) {
 	return len(p) - 1, nil
 }
 
+func TestDownloadProbesDoNotConsumeQuotaOrReserveSlots(t *testing.T) {
+	srv, _ := newTestServerCaps(t, 1, 1)
+	tr, parts, first, second := writeTwoPartReady(t, srv)
+	tr.ETag = fmt.Sprintf("%x", sha256.Sum256(append(first, second...)))
+	if err := srv.st.CompleteTransfer(tr.ID, makeRecord(64), int64(len(first)+len(second)), tr.ETag); err != nil {
+		t.Fatal(err)
+	}
+	path := "/api/downloads/" + tr.ID
+	handler := srv.Handler()
+	req := httptest.NewRequest("HEAD", path, nil)
+	req.Header.Set("X-Download-Resume", "new")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != 200 || w.Body.Len() != 0 || w.Header().Get("X-Download-Resume") != "" ||
+		w.Header().Get("Content-Length") != fmt.Sprint(parts[0].StoredSize+parts[1].StoredSize) ||
+		w.Header().Get("ETag") != quoteETag(tr.ETag) {
+		t.Errorf("HEAD: status %d, %d body bytes, unexpected metadata", w.Code, w.Body.Len())
+	}
+	got, err := srv.st.GetTransfer(tr.ID)
+	if err != nil || got.DownloadCount != 0 {
+		t.Errorf("HEAD changed quota or failed: %v", err)
+	}
+	for _, method := range []string{"GET", "HEAD", "DELETE", "PUT"} {
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, httptest.NewRequest(method, path+"/queue", nil))
+		if w.Code != 405 || w.Header().Get("Allow") != "POST" {
+			t.Errorf("%s /queue: %d, want 405 Allow POST", method, w.Code)
+		}
+	}
+	if c := srv.q.Counts(); c.DownloadActive != 0 || c.DownloadWaiting != 0 {
+		t.Errorf("probes reserved download slots: %+v", c)
+	}
+}
+
 func TestDownloadFailurePaths(t *testing.T) {
 	record := makeRecord(2048)
 

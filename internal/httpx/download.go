@@ -62,6 +62,12 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 		s.handleDownloadQueueReservation(w, target)
 		return
 	}
+	if r.Method == http.MethodHead {
+		// A probe has no body and must never spend a download or resume token.
+		setCiphertextHeaders(w, target, target.u.Size)
+		w.WriteHeader(http.StatusOK)
+		return
+	}
 	spec, ok := s.validateDownloadRequest(w, r, target)
 	if !ok {
 		return
@@ -95,6 +101,15 @@ func parseDownloadRequest(w http.ResponseWriter, r *http.Request) (downloadReque
 		dr.infoOnly = true
 	}
 	dr.manifestOnly = q.Get("manifest") == "1"
+	if dr.queueOnly && r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return dr, false
+	}
+	if dr.queueOnly && (dr.infoOnly || dr.manifestOnly) {
+		jsonErr(w, "bad_request", "ambiguous queue request", http.StatusBadRequest)
+		return dr, false
+	}
 	if !dr.queueOnly && r.Method != http.MethodGet && r.Method != http.MethodHead {
 		http.Error(w, "method not allowed", 405)
 		return dr, false

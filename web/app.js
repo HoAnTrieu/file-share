@@ -603,20 +603,13 @@ function sleep(ms, signal) {
   });
 }
 
-function parseErrorText(text) {
-  try {
-    const obj = JSON.parse(text || "");
-    const msg = obj && obj.error && typeof obj.error.message === "string"
-      ? obj.error.message : "";
-    return msg.toLowerCase();
-  } catch (e) {
-    return "";
-  }
-}
-
 function isTicketConflict(text) {
-  const msg = parseErrorText(text);
-  return msg.indexOf("ticket") >= 0 || msg.indexOf("slot") >= 0;
+  try {
+    const code = JSON.parse(text)?.error?.code;
+    return code === "upload_ticket_expired" || code === "upload_waiting";
+  } catch (e) {
+    return false;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1129,7 +1122,7 @@ async function sendPartWithRetry(ctx, n, body, signal) {
       if (result.status === 409) {
         ctx.pending.delete(n);
         if (isTicketConflict(result.text)) {
-          if (++reacquire > 3) throw new UploadError("verify", MSG_VERIFY);
+          if (++reacquire > 3) throw new UploadError("transient", MSG_TRANSIENT);
           const status = await refreshStatus(ctx);
           if (status.status !== "uploading" || !status.queue) {
             throw new UploadError("verify", MSG_VERIFY);
@@ -1372,7 +1365,7 @@ async function postCompleteWithRetry(ctx, manifestBytes) {
       }
       if (result.status === 409) {
         if (isTicketConflict(result.text)) {
-          if (++reacquire > 3) throw new UploadError("verify", MSG_VERIFY);
+          if (++reacquire > 3) throw new UploadError("transient", MSG_COMPLETE_TRANSIENT);
           const status = await refreshStatus(ctx);
           if (status.status === "uploading" && status.queue) {
             await ensureQueueReady(ctx, status.queue);

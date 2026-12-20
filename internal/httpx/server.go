@@ -153,7 +153,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]string{"status": "ok", "version": s.buildVersion()})
 	})
-	return withSecurity(mux)
+	return withSecurity(mux, s.cfg.BaseURL)
 }
 
 const htmlCSP = "default-src 'self'; script-src 'self'; worker-src 'self'; connect-src 'self'; " +
@@ -162,13 +162,18 @@ const htmlCSP = "default-src 'self'; script-src 'self'; worker-src 'self'; conne
 
 // withSecurity removes CORS wildcard access, rejects cross-origin API calls,
 // prevents caching of API secrets, and sets conservative browser headers.
-func withSecurity(h http.Handler) http.Handler {
+func withSecurity(h http.Handler, baseURL string) http.Handler {
+	publicHost := ""
+	if u, err := url.Parse(baseURL); err == nil && u.Scheme == "https" && u.User == nil &&
+		(u.Path == "" || u.Path == "/") && u.RawQuery == "" && u.Fragment == "" {
+		publicHost = u.Host
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			w.Header().Set("Cache-Control", "no-store")
-			if origin := r.Header.Get("Origin"); origin != "" && !sameOrigin(r) {
+			if origin := r.Header.Get("Origin"); origin != "" && !sameOrigin(r, publicHost) {
 				jsonErr(w, "forbidden", "cross-origin request not allowed", http.StatusForbidden)
 				return
 			}
@@ -181,16 +186,22 @@ func withSecurity(h http.Handler) http.Handler {
 	})
 }
 
-func sameOrigin(r *http.Request) bool {
+func sameOrigin(r *http.Request, publicHost string) bool {
 	origin := r.Header.Get("Origin")
 	if origin == "" {
 		return true // CLI clients have no Origin; capabilities remain required.
 	}
 	u, err := url.Parse(origin)
-	// Reject cross-origin requests before they reach any handler.
-	// A reverse proxy must forward the public Host header (see DEPLOY.md).
-	return err == nil && (u.Scheme == "http" || u.Scheme == "https") &&
-		u.Host != "" && u.Host == r.Host && u.User == nil && u.RawQuery == "" && u.Fragment == "" && u.Path == ""
+	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" ||
+		u.Path != "" || u.ForceQuery || len(r.Header.Values("Origin")) != 1 {
+		return false
+	}
+	// A tunnel may rewrite Host. Trust only the explicitly configured HTTPS
+	// authority, never a client-supplied X-Forwarded-Host.
+	if strings.EqualFold(u.Host, publicHost) {
+		return u.Scheme == "https"
+	}
+	return strings.EqualFold(u.Host, r.Host) && (u.Scheme == "https" || (r.TLS == nil && u.Scheme == "http"))
 }
 
 func noCache(h http.Handler) http.Handler {

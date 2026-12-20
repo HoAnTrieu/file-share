@@ -115,8 +115,11 @@ or upgrade them. Keep the rc.4 volume untouched.
 
    If port 18080 is occupied, change only the **left** port, e.g.
    `127.0.0.1:18090:18080`, and point the HTTPS proxy/tunnel at that port. Set
-   `PUBLIC_URL` to the public HTTPS URL when share links must be reachable from
-   other devices. Never set `PUBLIC_URL` to `http://127.0.0.1`.
+   `PUBLIC_URL` to the exact public HTTPS origin (include any non-default port)
+   if the proxy changes `Host`. Open the sender via that HTTPS address: share
+   links use the browser origin, even when `PUBLIC_URL` is set. Keep the rc.4
+   proxy route and storage separate. For a parallel test on port 18090 check
+   `curl -f http://127.0.0.1:18090/api/healthz` and confirm the rc.5 version.
 
    In CasaOS Terminal (`/bin/sh`), run `status` once or `dashboard` for a live
    view. Restrict Terminal to trusted administrators: the shell can read/write
@@ -312,11 +315,12 @@ server {
 
     location / {
         proxy_pass http://127.0.0.1:18080;
-        proxy_set_header Host $host;
+        proxy_set_header Host $http_host;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header X-Forwarded-Host $host;
         # Real client IP for rate limiting. Enable TRUST_PROXY=1 in compose.
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        # Replace caller-provided forwarding headers at the trusted edge.
+        proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_request_buffering off;
         proxy_buffering off;

@@ -73,6 +73,10 @@ func TestCompleteEnforcesUploadQueue(t *testing.T) {
 		if w.Code != 409 {
 			t.Fatalf("waiting complete => %d %s", w.Code, w.Body)
 		}
+		var reply struct{ Error struct{ Code string } }
+		if json.Unmarshal(w.Body.Bytes(), &reply) != nil || reply.Error.Code != "upload_waiting" {
+			t.Fatalf("expected recoverable queue code: %s", w.Body)
+		}
 		got, err := srv.st.GetTransfer(u.ID)
 		if err != nil || got.Status != "uploading" {
 			t.Fatalf("waiting complete changed state: %+v %v", got, err)

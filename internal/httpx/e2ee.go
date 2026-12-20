@@ -275,7 +275,7 @@ func (s *Server) admitPart(w http.ResponseWriter, r *http.Request, id string, pa
 	}
 	qs, qerr := s.q.AcquireUploadTicket(id, s.logicalTotal(u.Count), expectedTicket)
 	if errors.Is(qerr, queue.ErrNotFound) {
-		jsonErr(w, "conflict", "upload ticket expired", 409)
+		jsonErr(w, "upload_ticket_expired", "upload ticket expired", 409)
 		return "", nil
 	}
 	if errors.Is(qerr, queue.ErrQueueFull) {
@@ -510,7 +510,7 @@ func (s *Server) uploadPart(w http.ResponseWriter, r *http.Request, id string, p
 		return
 	}
 	if !s.q.TouchUpload(ticket) {
-		jsonErr(w, "conflict", "upload slot no longer active", 409)
+		jsonErr(w, "upload_ticket_expired", "upload slot no longer active", 409)
 		return
 	}
 	if existing, err := s.st.GetPart(id, partNo); err == nil {
@@ -642,7 +642,7 @@ func (s *Server) completeUpload(w http.ResponseWriter, r *http.Request, id strin
 			return false
 		}
 		if errors.Is(qerr, queue.ErrNotFound) {
-			jsonErr(w, "conflict", "upload ticket expired", 409)
+			jsonErr(w, "upload_ticket_expired", "upload ticket expired", 409)
 			return false
 		}
 		if qerr != nil {
@@ -651,11 +651,11 @@ func (s *Server) completeUpload(w http.ResponseWriter, r *http.Request, id strin
 		}
 		if qs.State != string(queue.StateActive) {
 			s.syncQueue()
-			jsonErr(w, "conflict", "upload is waiting in queue", 409)
+			jsonErr(w, "upload_waiting", "upload is waiting in queue", 409)
 			return false
 		}
 		if !s.q.TouchUpload(qs.TicketID) {
-			jsonErr(w, "conflict", "upload ticket expired", 409)
+			jsonErr(w, "upload_ticket_expired", "upload ticket expired", 409)
 			return false
 		}
 		ticket = qs.TicketID

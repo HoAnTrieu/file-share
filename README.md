@@ -197,7 +197,7 @@ of that response is not a decrypted result.
 | Variable | Default | Meaning |
 |---|---|---|
 | `PORT` | `8080` (local), `18080` (homelab) | Host port mapped to container port `18080`. CasaOS sets `18080` directly. |
-| `PUBLIC_URL` | empty | HTTPS base URL used for trusted share links (e.g. `https://files.example.com`). |
+| `PUBLIC_URL` | empty | Exact public HTTPS origin, including non-default port, accepted when a proxy rewrites Host. Links use the browser's current origin. |
 | `MAX_UPLOADS` | `1` | Upload lane capacity, 1–4. |
 | `MAX_DOWNLOADS` | `1` | Download lane capacity, 1–4. |
 | `COMPRESS` | `auto` | Browser-side compression policy sent to the client: `off` (RAW), `auto` (keep GZIP only when smaller), `force` (always GZIP). Stored with each upload at creation and fixed for its lifetime. |
@@ -237,10 +237,10 @@ server {
     client_max_body_size 8m;
     location / {
         proxy_pass http://127.0.0.1:18080;
-        proxy_set_header Host $host;
+        proxy_set_header Host $http_host;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header X-Forwarded-Host $host;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_request_buffering off;
         proxy_buffering off;
