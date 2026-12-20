@@ -26,7 +26,7 @@ A Matrix-pixel file transfer server with resumable uploads, a two-lane queue, an
 - **Matrix pixel theme** — near-black UI, accent presets, custom color, music.
 - **Automatic cleanup** — startup and every 30 minutes; expired, stale and orphan files.
 - **Low RAM** — streams to disk; never buffers a whole transfer.
-- **Docker or Windows** — scratch image with an optional read-only CLI dashboard, plus a 360×400 Windows dashboard with install scripts.
+- **Docker or Windows** — non-root BusyBox image with a read-only CLI dashboard, plus a 360×400 Windows dashboard with install scripts.
 
 ### A real transfer, not a speed promise
 
@@ -66,7 +66,7 @@ cd file-share
 docker compose up -d --build
 ```
 
-Open **http://localhost:8080**. Data lives in the `transfer_data` volume.
+Open **http://localhost:8080**. The rc.4.0 development build uses a fresh `transfer_rc4_data` volume. Do not reuse pre-rc.4 data directories; previous links and unfinished transfers are not migrated.
 Copy `.env.example` to `.env` to change `PORT`, `PUBLIC_URL`, or lane capacity.
 For the published **Linux/amd64** prerelease image and CasaOS instructions, see [`docker-compose.casaos.yml`](docker-compose.casaos.yml) and [`DEPLOY.md`](DEPLOY.md). Other architectures can build from source until a multi-arch image is published.
 
@@ -94,6 +94,9 @@ view. It connects over a private socket under `/data` to the running server;
 it does not open a new network port or require an admin token:
 
 ```bash
+docker exec -it transfer /bin/sh                     # CasaOS Terminal; trusted admins only
+docker exec transfer status                          # shortcut for --dashboard-once
+docker exec -it transfer dashboard                   # shortcut for --dashboard
 docker exec -it transfer /transfer --dashboard       # live; Ctrl+C closes the view only
 docker exec transfer /transfer --dashboard-once       # one plain snapshot for scripts
 ```
@@ -101,7 +104,7 @@ docker exec transfer /transfer --dashboard-once       # one plain snapshot for s
 Use the same `--data` directory as the running container if you changed the
 default. `docker logs transfer` remains the place for full server logs.
 
-In rc.3, compare two snapshots from the same process. Byte counters include
+`COMPRESS` shows the current mode and cumulative parts committed since startup, not current disk usage. Saved bytes may be negative. `BYTES` counters include
 retries and count HTTP bodies before any proxy processing. Queue time sums
 the waits of promoted tickets. Write time covers upload file writes, and
 verification time includes reading and hashing completed parts. Heap is Go
@@ -132,7 +135,7 @@ Resume requests may need to queue again. Treat ticket URLs as private.
 | `PUBLIC_URL` | empty | Base URL used in share links. Empty uses the browser's address. |
 | `MAX_UPLOADS` | `1` | Upload lane capacity, 1–4. |
 | `MAX_DOWNLOADS` | `1` | Download lane capacity, 1–4. |
-| `COMPRESS` | `off` | `auto` offers optional gzip for compressible uploads in supporting browsers; stored gzip parts save disk and transfer bytes. Raw clients still work. |
+| `COMPRESS` | `auto` | Browser gzip for any MIME type. `auto` retains only smaller parts, `off` requires raw, `force` requires gzip even when larger. |
 | `ADMIN_TOKEN` | empty | Bearer token for admin listing and upload deletion. Set a strong secret before public exposure; an empty value leaves these operations unprotected. |
 | `TRUST_PROXY` | `0` | Set `1` behind a reverse proxy to trust `X-Forwarded-For` / `X-Real-IP`. |
 | `DATA_DIR` | `/data` | Container data directory. |
@@ -140,7 +143,7 @@ Resume requests may need to queue again. Treat ticket URLs as private.
 | `--port` | `18080` source / `8080` exe | Listen port shortcut. |
 
 > [!IMPORTANT]
-> Back up the database **and** blobs before enabling `COMPRESS=auto`. Gzip-stored uploads remain readable if you switch back to `off` on this version, but the v1.0.0 binary cannot serve them correctly after a rollback. The default is deliberately `off`. See [DEPLOY.md](DEPLOY.md) for CasaOS setup, backups, and public access.
+> Each upload keeps the compression policy chosen at creation, even after a restart. An unavailable or failing browser compressor falls back to raw in `auto` and stops the upload in `force`. See [DEPLOY.md](DEPLOY.md) for fresh storage, backups and public access.
 
 ## LAN, firewall and proxies
 
@@ -162,8 +165,7 @@ Only set `TRUST_PROXY=1` when direct access to the origin is blocked and the tru
 
 ## How it works
 
-1. The browser creates an upload session and sends 4 MB parts; the server verifies and stores each part.
-   With `COMPRESS=auto`, supported browsers probe and gzip compressible files on upload. Downloads remain byte-identical, including resumed ranges: normal browser responses are raw, while API clients can request stored gzip bytes with `Accept-Encoding: gzip` and `X-Transfer-Accept-Compressed: gzip` on a full GET. Already-compressed media stays raw.
+1. The browser independently tries gzip on each 4 MiB part in `auto`, including media. The server verifies the original bytes and stores each part in the submitted encoding. Standard downloads and ranges return original bytes. Only an all-gzip full GET with both `Accept-Encoding: gzip` and `X-Transfer-Accept-Compressed: gzip` can return stored gzip members.
 2. Upload status returns received parts, so a retry or refresh resumes where it stopped.
 3. Completed transfers stream out with `Range` support; a full body frees the download slot immediately, an interrupted one keeps a 30 s resume grace.
 4. Each lane is FIFO with rank/ETA; waiting clients poll, auto-start, or cancel their ticket.
@@ -187,7 +189,7 @@ tests/           Go + Playwright tests
 docs/            README screenshots
 main.go          server entry point
 main_windows.go  Windows dashboard
-Dockerfile       multi-stage scratch image
+Dockerfile       multi-stage BusyBox image
 docker-compose.yml
 ```
 

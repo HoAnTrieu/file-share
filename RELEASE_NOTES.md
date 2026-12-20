@@ -1,3 +1,10 @@
+# TRANSFER.EXE 2.0.0-rc.4.0 (local candidate, unpublished)
+
+- Use fresh development storage. No pre-rc.4 migration. Old volumes and release tags are separate.
+- Per-part client gzip on every file type: `auto` (default), `off`, `force`. FORCE can expand data and requires browser compression support.
+- Mixed RAW/GZIP resume, original-byte SHA-256 and Range, committed savings in the browser and Linux dashboard.
+- Non-root BusyBox shell with `status` and `dashboard`. No Cloudflared changes or claims of improved Tunnel throughput.
+
 # TRANSFER.EXE v2.0.0-rc.1 (prerelease)
 
 This prerelease is built from the reviewed working tree after the v1.0.0 release. It includes a Windows x64 GUI archive and a separately published Linux/amd64 Docker image:

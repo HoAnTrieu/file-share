@@ -1,5 +1,7 @@
 # TRANSFER.EXE — Lộ trình và nhật ký điều tra
 
+**rc.4.0 local candidate — 20/12/2026:** Universal per-part compression and BusyBox CasaOS Terminal implemented on branch `release/2.0.0-rc.4`. `COMPRESS=auto` is the default example; `off` forces RAW, `force` forces GZIP. Fresh rc.4 storage is intentional; pre-rc.4 volumes/links are not migrated. Mixed RAW/GZIP resume, SHA-256, Range, Docker 256 MiB health, non-root `/bin/sh`, `status` and `dashboard` passed isolated tests. No Docker Hub publication or CasaOS production deployment.
+
 **rc.3.3 — 20/12/2026:** UI upload hiển thị byte đang truyền (không đếm trùng retry), tốc độ gần thời gian thực, trạng thái `UPLOADING/VERIFYING/DONE`, retry; status probe nhận phần đã commit dù response bị mất. Giữ nguyên chunk/server, chưa tuyên bố sửa nghẽn ISP/Tunnel. Docker Hub digest `sha256:aa821d0d9473ce79f0365b94ff4b037b2006724e9b411efd4088ab22975bb64c`; Compose CasaOS đã trỏ tag này. Test `go test ./...`, `go vet ./...`, recovery browser, filename và queue reload đạt; Docker 256 MiB health/dashboard đạt. Chưa triển khai CasaOS thật.
 
 **20/12 14:07–14:14 — [sau khi chủ máy báo restart transfer](docs/benchmarks/rc32-post-transfer-20261220/README.md):** 12 MiB LAN 2,842 s, Tunnel 1/2/3 luồng 78,93/101,10/99,14 KiB/s. SHA khớp 4/4. Không phục hồi upload sau hai lần restart riêng. Ưu tiên đối chứng cùng máy, cùng tệp, khác mạng thay vì xóa volume.

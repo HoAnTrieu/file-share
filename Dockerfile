@@ -11,9 +11,8 @@ RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
     go build -trimpath -ldflags="-s -w -X main.version=$VERSION" -o /out/transfer . \
     && mkdir -p /out/data
 
-# scratch: no shell, no package manager, no curl. The binary itself is the
-# healthcheck (`transfer -healthcheck`), so this works without extra tools.
-FROM scratch
+# One non-root runtime with a shell for the CasaOS Terminal.
+FROM busybox:stable@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662
 ARG VERSION=dev
 LABEL org.opencontainers.image.title="TRANSFER.EXE" \
       org.opencontainers.image.description="Single-file, no-sign-in file transfer" \
@@ -21,6 +20,10 @@ LABEL org.opencontainers.image.title="TRANSFER.EXE" \
       org.opencontainers.image.licenses="MIT"
 COPY --from=build /out/transfer /transfer
 COPY --from=build --chown=65532:65532 /out/data /data
+RUN mkdir -p /usr/local/bin \
+    && printf '%s\n' '#!/bin/sh' 'exec /transfer --dashboard-once "$@"' > /usr/local/bin/status \
+    && printf '%s\n' '#!/bin/sh' 'exec /transfer --dashboard "$@"' > /usr/local/bin/dashboard \
+    && chmod 755 /usr/local/bin/status /usr/local/bin/dashboard
 USER 65532:65532
 ENV DATA_DIR=/data
 EXPOSE 18080

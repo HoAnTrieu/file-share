@@ -22,33 +22,27 @@ the container listens on port 18080 and persists SQLite and uploaded parts
 under `/data`. Check the Ubuntu host architecture with `uname -m` (`x86_64`
 is `amd64`, `aarch64` is `arm64`). Run **one** container per data directory.
 
-1. Pull `hoantrieu/file-transfer-exe:2.0.0-rc.1` on an **amd64/x86_64** CasaOS
-   host after publication, or build from reviewed source on your Ubuntu host.
-   Do not pull that tag on arm64 until a multi-architecture image is published.
-   The existing v1.0.0 Windows release is
-   not this uncommitted build. **The current changes are uncommitted; cloning
-   the public repository will not include them.** Transfer the reviewed source
-   to the CasaOS host or publish a new image first. For a local build (no
-   registry login):
+1. **rc.4.0 is a local development candidate, not a published tag.** Build
+   on the CasaOS host from the reviewed rc.4 source. Use fresh storage:
+   pre-rc.4 databases, links and in-flight uploads are not supported. Do not
+   remove the previous volume. Use a different container name and host port
+   if you are keeping a previous instance running.
 
    ```bash
    cd /path/to/file-share
-   docker build -t transfer-exe:casaos-local .
+   docker build --build-arg VERSION=2.0.0-rc.4.0 -t hoantrieu/file-transfer-exe:2.0.0-rc.4.0 .
    ```
 2. In CasaOS choose **App Store → Custom Install → Import Compose** (wording
-   may vary by CasaOS version). Paste `docker-compose.casaos.yml`, replace
-   `hoantrieu/file-transfer-exe:2.0.0-rc.1` with `transfer-exe:casaos-local`
-   if you built locally instead. Use CasaOS's
+   may vary by CasaOS version). Paste `docker-compose.casaos.yml`. Use CasaOS's
    configured `/DATA/AppData` location; if
    your disks use a different path, edit the bind mount accordingly.
    A local build must be performed **on the CasaOS host's Docker daemon**;
    images built in WSL on your PC are not automatically available to CasaOS.
 3. Before starting the app, create a writable data directory on the Ubuntu
-   host (run this on the host, not inside the scratch container):
+   host (not inside the container):
 
    ```bash
-   sudo mkdir -p /DATA/AppData/transfer-exe/data
-   sudo chown -R 65532:65532 /DATA/AppData/transfer-exe/data
+   sudo install -d -o 65532 -g 65532 -m 750 /DATA/AppData/transfer-exe-rc4/data
    ```
 
 4. Install/start in CasaOS, check the container is healthy, then browse to
@@ -70,8 +64,11 @@ is `amd64`, `aarch64` is `arm64`). Run **one** container per data directory.
    `18090:18080`, and use `http://<server-lan-ip>:18090/`. Set `PUBLIC_URL`
    to that URL when share links must be reachable from other devices.
 
-Keep `COMPRESS=off` for initial deployment. `auto` stores gzip-encoded parts;
-the published v1.0.0 binary cannot read those parts after rollback. Never
+In CasaOS Terminal (`/bin/sh`), run `status` once or `dashboard` for a live
+view. Restrict Terminal to trusted administrators: the shell can write `/data`.
+`COMPRESS=auto` (default) keeps only smaller gzip parts. `off` requires raw;
+`force` requires browser gzip and may expand data. Changes affect new uploads
+only. No Cloudflared protocol change is required. Never
 expose port 18080 to the internet directly: uploads can still be held open by
 slow clients. For public access, put an HTTPS reverse proxy with upload body
 timeouts and size limits in front. Restrict the host port to the proxy (e.g.
@@ -89,13 +86,13 @@ mount shown above, from the Ubuntu host:
 
 ```bash
 docker stop transfer
-sudo tar -C /DATA/AppData/transfer-exe -czf "$HOME/transfer-backup-$(date +%Y%m%d).tar.gz" data
+sudo tar -C /DATA/AppData/transfer-exe-rc4 -czf "$HOME/transfer-backup-$(date +%Y%m%d).tar.gz" data
 docker start transfer
 ```
 
 Store backups somewhere other than the same disk. To restore, stop the app,
 move the existing `data` directory aside, extract the archive into
-`/DATA/AppData/transfer-exe`, re-apply ownership `65532:65532`, and restart.
+`/DATA/AppData/transfer-exe-rc4`, re-apply ownership `65532:65532`, and restart.
 Back up **before** switching image versions or enabling compression; rolling
 back to v1.0.0 with gzip data is not supported.
 
@@ -108,15 +105,16 @@ source tree**, run on a Linux Docker/buildx host:
 
 ```bash
 docker login
-docker build --build-arg VERSION=2.0.0-rc.1 -t hoantrieu/file-transfer-exe:2.0.0-rc.1 .
+: "${NEW_VERSION:?set a new unpublished tag}"
+docker build --build-arg VERSION="$NEW_VERSION" -t "hoantrieu/file-transfer-exe:$NEW_VERSION" .
 # inspect the locally built image and smoke-test result; only push when ready:
-docker push hoantrieu/file-transfer-exe:2.0.0-rc.1
-docker buildx imagetools inspect hoantrieu/file-transfer-exe:2.0.0-rc.1
+docker push "hoantrieu/file-transfer-exe:$NEW_VERSION"
+docker buildx imagetools inspect "hoantrieu/file-transfer-exe:$NEW_VERSION"
 ```
 
 The repository's `release.sh` is a separate generic publisher targeting
 `yourname/transfer-exe` and both a version and `latest`; **do not use it for
-the pinned `file-transfer-exe:2.0.0-rc.1` tag above.** The commands above
+the pinned `file-transfer-exe` tag above.** The commands above
 publish `linux/amd64` only and leave `latest` untouched. On Windows with
 Docker Desktop/WSL, run the commands in WSL after enabling a working buildx
 builder; multi-architecture builds may need QEMU/binfmt or a compatible
@@ -134,7 +132,7 @@ supported by the supplied `release.sh`.
 
 ## 4. Deploy without CasaOS
 
-Preferred: the published image.
+After publication only:
 
 ```bash
 export DOCKERHUB_USER=yourname
@@ -161,8 +159,8 @@ Both queue lanes default to one active transfer. Set `MAX_UPLOADS` and
 `MAX_DOWNLOADS` to `1`-`4` in the compose environment if the server has
 capacity for more.
 
-The image is `FROM scratch` and runs as UID `65532` (no shell, no package
-manager). The container healthcheck executes `/transfer -healthcheck`, not
+The BusyBox image runs as UID `65532` without a package manager.
+The container healthcheck executes `/transfer -healthcheck`, not
 `curl`/`wget`.
 
 Cleanup runs at container startup and every 30 minutes: expired transfers,
@@ -309,9 +307,9 @@ docker compose -f docker-compose.homelab.yml up -d
 ## 9. Backup (Docker named volume)
 
 For `docker-compose.homelab.yml` or `docker-compose.yml`, data lives in the
-Compose project's `transfer_data` volume (usually `<project>_transfer_data`);
+Compose project's `transfer_rc4_data` volume (usually `<project>_transfer_rc4_data`);
 find its exact name with `docker volume ls`. **Stop** the container first so
-SQLite WAL and blobs are consistent. The app image has no shell, so use a
+SQLite WAL and blobs are consistent. Use a
 helper container, replacing `VOLUME_NAME` with the actual volume name:
 
 ```bash
@@ -332,7 +330,7 @@ docker start transfer
 
 ## 10. Notes
 
-- Runs as non-root UID 65532; no shell or package manager in the image.
+- Runs as non-root UID 65532 with BusyBox `/bin/sh` and no package manager.
 - Healthcheck: `GET /api/healthz` via `/transfer -healthcheck`.
 - `restart: unless-stopped`.
 - `ADMIN_TOKEN` enables `DELETE /api/uploads/{id}` and
