@@ -172,19 +172,7 @@ function showFatalError(code, message, hint) {
   area.appendChild(wrap);
 }
 
-async function readBoundedBytes(res, maxBytes) {
-  if (res.headers.get("Content-Encoding")) {
-    try { res.body?.cancel?.(); } catch (e) {}
-    throw new Error("content_encoding");
-  }
-  const lenHeader = res.headers.get("Content-Length");
-  if (lenHeader !== null) {
-    if (!/^\d+$/.test(lenHeader.trim())) throw new Error("invalid_content_length");
-    if (Number(lenHeader) > maxBytes) {
-      try { res.body?.cancel?.(); } catch (e) {}
-      throw new Error("response_too_large");
-    }
-  }
+async function readBoundedStreamBytes(res, maxBytes) {
   if (!res.body) {
     const buf = new Uint8Array(await res.arrayBuffer());
     if (buf.length > maxBytes) throw new Error("response_too_large");
@@ -215,19 +203,61 @@ async function readBoundedBytes(res, maxBytes) {
   return out;
 }
 
-async function fetchBounded(url, { method = "GET", maxBytes, timeoutMs = 20000 } = {}) {
+// JSON endpoints may be transparently gzip/br-decoded by the browser behind a
+// proxy. Limit the decoded byte stream; ignore the compressed Content-Length
+// (it cannot match the decoded body size).
+async function readJSONBytes(res, maxBytes) {
+  return readBoundedStreamBytes(res, maxBytes);
+}
+
+// Ciphertext (manifest and stream) is never HTTP-compressed/transformed.
+async function readCiphertextBytes(res, maxBytes) {
+  if (res.headers.get("Content-Encoding")) {
+    try { res.body?.cancel?.(); } catch (e) {}
+    throw new Error("content_encoding");
+  }
+  const lenHeader = res.headers.get("Content-Length");
+  if (lenHeader !== null) {
+    if (!/^\d+$/.test(lenHeader.trim())) throw new Error("invalid_content_length");
+    if (Number(lenHeader) > maxBytes) {
+      try { res.body?.cancel?.(); } catch (e) {}
+      throw new Error("response_too_large");
+    }
+  }
+  return readBoundedStreamBytes(res, maxBytes);
+}
+
+async function fetchBounded(url, { method = "GET", maxBytes, timeoutMs = 20000, ciphertext = false } = {}) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
   try {
-    const res = await fetch(url, {
-      method,
-      cache: "no-store",
-      credentials: "omit",
-      referrerPolicy: "no-referrer",
-      signal: controller.signal,
-    });
-    const bytes = await readBoundedBytes(res, maxBytes);
-    return { status: res.status, headers: res.headers, bytes };
+    let res;
+    try {
+      res = await fetch(url, {
+        method,
+        cache: "no-store",
+        credentials: "omit",
+        referrerPolicy: "no-referrer",
+        signal: controller.signal,
+      });
+    } catch (e) {
+      throw new Error(timedOut ? "network_timeout" : "network_error");
+    }
+    try {
+      const bytes = ciphertext
+        ? await readCiphertextBytes(res, maxBytes)
+        : await readJSONBytes(res, maxBytes);
+      return { status: res.status, headers: res.headers, bytes };
+    } catch (e) {
+      if (timedOut || (e && (e.name === "AbortError" || e.name === "TypeError"))) {
+        throw new Error(timedOut ? "network_timeout" : "network_error");
+      }
+      throw e;
+    }
   } finally {
     clearTimeout(timer);
   }
@@ -421,6 +451,7 @@ async function load() {
 
     const manifestResult = await fetchBounded(`/api/downloads/${encodeURIComponent(id)}?manifest=1`, {
       maxBytes: MAX_MANIFEST_BODY,
+      ciphertext: true,
     });
     if (manifestResult.status === 410) {
       try { secret.fill(0); } catch (e) {}
@@ -454,6 +485,12 @@ async function load() {
     if (msg === "unsupported_version" || msg === "invalid_version") {
       setDownloadState("notfound");
       showFatalError("UNSUPPORTED FORMAT", "Unsupported transfer format. Ask the sender for a new link.");
+    } else if (msg === "network_timeout") {
+      setDownloadState("notfound");
+      showFatalError("TIMEOUT", "The download service timed out. Check your connection and reload this page.", "Check your connection and try again.");
+    } else if (msg === "network_error") {
+      setDownloadState("notfound");
+      showFatalError("CONNECTION ERROR", "Could not reach the download service. Check your connection and reload this page.", "Check your connection and try again.");
     } else if (msg === "info_unavailable" || msg === "manifest_unavailable") {
       setDownloadState("notfound");
       showFatalError("DOWNLOAD API", "Download service unavailable. Try again later.");
@@ -643,8 +680,8 @@ async function streamAndDecrypt({ manifest, info, worker, sink }) {
     if (mustResume) {
       headers["Range"] = `bytes=${verifiedOffset}-`;
       headers["If-Range"] = info.etag;
-      if (retries > 0) headers["X-Transfer-Retry"] = "1";
     }
+    if (retries > 0) headers["X-Transfer-Retry"] = "1";
     const controller = new AbortController();
     let timer = null;
     const arm = () => { if (timer) clearTimeout(timer); timer = setTimeout(() => controller.abort(), 45000); };
@@ -668,14 +705,16 @@ async function streamAndDecrypt({ manifest, info, worker, sink }) {
         }
         arm();
         if (response.status === 202) {
-          let q = null;
+          let qbytes;
           try {
-            const qbytes = await readBoundedBytes(response, MAX_INFO_BODY);
-            q = parseJSONBytes(qbytes);
+            qbytes = await readJSONBytes(response, MAX_INFO_BODY);
           } catch (e) {
             try { response.body?.cancel?.(); } catch (e2) {}
-            q = null;
+            if (e && e.message === "response_too_large") throw new Error("queue_failed");
+            throw transientError("network_error");
           }
+          let q;
+          try { q = parseJSONBytes(qbytes); } catch (e) { throw new Error("queue_failed"); }
           if (!q || typeof q.ticketId !== "string" || !q.ticketId) throw new Error("queue_failed");
           if (++queueWaits > 10) throw new Error("queue_failed");
           activeQueueTicket = q.ticketId;

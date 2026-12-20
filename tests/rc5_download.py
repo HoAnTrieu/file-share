@@ -40,6 +40,7 @@ APP_DOWNLOAD_JS = WEB / "app_download.js"
 MAX_PART = 4 * 1024 * 1024
 MAX_BODY = MAX_PART + 64 * 1024 + 29
 MAX_MANIFEST = 512 * 1024
+MAX_INFO_BODY = 64 * 1024
 MAX_SIZE = 10 * 1024 * 1024 * 1024
 MAX_BLOB = 64 * 1024 * 1024
 WRONG_HASH = "0" * 64
@@ -154,8 +155,16 @@ class Transfer:
     downloads: int = 0
     info_status: int = 200
     info_override: dict | None = None
+    info_raw_bytes: bytes | None = None
+    gzip_info: bool = False
+    gzip_queue: bool = False
+    info_network_error: bool = False
+    manifest_network_error: bool = False
+    info_delay: float = 0.0
+    manifest_delay: float = 0.0
     manifest_status: int = 200
     manifest_override: bytes | None = None
+    manifest_gzip: bool = False
     stream_actions: list[dict] = field(default_factory=list)
     queue_wait_polls: int = 0
     queue_remaining: int = 0
@@ -407,18 +416,39 @@ class FixtureServer:
             except (BrokenPipeError, ConnectionResetError):
                 handler.close_connection = True
 
-    def send_json(self, handler, status, obj, method):
-        body = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    def send_json_bytes(self, handler, status, body, method, *, gzip_encoding=False):
+        if gzip_encoding:
+            body = gzip.compress(body, mtime=0)
         headers = {
             "Content-Type": "application/json",
             "Cache-Control": "no-store",
             "X-Content-Type-Options": "nosniff",
-            "Content-Length": str(len(body)),
         }
+        if gzip_encoding:
+            headers["Content-Encoding"] = "gzip"
+        headers["Content-Length"] = str(len(body))
         self.write_raw(handler, status, headers, body, head=(method == "HEAD"))
+
+    def send_json(self, handler, status, obj, method, *, gzip_encoding=False):
+        self.send_json_bytes(
+            handler, status, json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
+            method, gzip_encoding=gzip_encoding,
+        )
 
     def send_json_error(self, handler, status, code, message, method):
         self.send_json(handler, status, {"error": {"code": code, "message": message}}, method)
+
+    @staticmethod
+    def abort_without_response(handler):
+        handler.close_connection = True
+        try:
+            handler.connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            handler.connection.close()
+        except OSError:
+            pass
 
     # --- routing ---------------------------------------------------------
     def route(self, handler: BaseHTTPRequestHandler, method: str):
@@ -543,7 +573,8 @@ class FixtureServer:
                 "capacity": 1,
                 "etaSeconds": 3 if state == "waiting" else None,
             }
-        self.send_json(handler, 200, status, method)
+            gzip_encoding = tr.gzip_queue
+        self.send_json(handler, 200, status, method, gzip_encoding=gzip_encoding)
 
     def serve_download_api(self, handler, method, path: str, query: dict, headers: dict):
         rest = path[len("/api/downloads/"):].rstrip("/")
@@ -577,26 +608,46 @@ class FixtureServer:
         self.serve_stream(handler, method, tr, query, headers)
 
     def serve_info(self, handler, method, tr: Transfer):
+        if tr.info_delay > 0:
+            time.sleep(tr.info_delay)
+        if tr.info_network_error:
+            self.abort_without_response(handler)
+            return
         if tr.info_status != 200:
             code = "expired" if tr.info_status == 410 else "not_found"
             self.send_json_error(handler, tr.info_status, code, code, method)
             return
         with self.lock:
-            body = dict(tr.info_override) if tr.info_override is not None else self.info_json(tr)
-        self.send_json(handler, 200, body, method)
+            if tr.info_raw_bytes is not None:
+                body = tr.info_raw_bytes
+            else:
+                obj = dict(tr.info_override) if tr.info_override is not None else self.info_json(tr)
+                body = json_bytes(obj)
+            gzip_encoding = tr.gzip_info
+        self.send_json_bytes(handler, 200, body, method, gzip_encoding=gzip_encoding)
 
     def serve_manifest(self, handler, method, tr: Transfer):
+        if tr.manifest_delay > 0:
+            time.sleep(tr.manifest_delay)
+        if tr.manifest_network_error:
+            self.abort_without_response(handler)
+            return
         if tr.manifest_status != 200:
             self.send_json_error(handler, tr.manifest_status, "not_found", "manifest unavailable", method)
             return
         with self.lock:
             body = tr.manifest_override if tr.manifest_override is not None else tr.manifest_body
+            gzip_encoding = tr.manifest_gzip
+        if gzip_encoding:
+            body = gzip.compress(body, mtime=0)
         headers = {
             "Content-Type": "application/octet-stream",
             "Cache-Control": "private, no-store, no-transform",
             "X-Content-Type-Options": "nosniff",
             "Content-Length": str(len(body)),
         }
+        if gzip_encoding:
+            headers["Content-Encoding"] = "gzip"
         self.write_raw(handler, 200, headers, body, head=(method == "HEAD"))
 
     def serve_queue_acquire(self, handler, method, tr: Transfer):
@@ -621,7 +672,8 @@ class FixtureServer:
                 "capacity": 1,
                 "etaSeconds": 3 if state == "waiting" else None,
             }
-        self.send_json(handler, 202 if state == "waiting" else 200, status, method)
+            gzip_encoding = tr.gzip_queue
+        self.send_json(handler, 202 if state == "waiting" else 200, status, method, gzip_encoding=gzip_encoding)
 
     def parse_range(self, header: str | None, total: int):
         if not header:
@@ -665,6 +717,43 @@ class FixtureServer:
         with self.lock:
             action = tr.stream_actions.pop(0) if tr.stream_actions else {}
             tr.stream_count += 1
+        if action.get("abort_before_headers"):
+            with self.lock:
+                self.stream_log.append({
+                    "id": tr.id, "method": method, "status": 0, "aborted_before_headers": True,
+                    "request_range": headers.get("range"), "request_if_range": if_range,
+                    "request_token": token_header, "resume": resume,
+                })
+            self.abort_without_response(handler)
+            return
+        if action.get("status_202"):
+            with self.lock:
+                ticket = "q-" + tr.id
+                self.queue_tickets[ticket] = tr.id
+                tr.queue_started = True
+                tr.queue_remaining = 0
+                self.stream_log.append({
+                    "id": tr.id, "method": method, "status": 202,
+                    "request_range": headers.get("range"), "request_if_range": if_range,
+                    "request_token": token_header, "resume": resume,
+                    "gzip": bool(action.get("gzip")),
+                })
+            self.send_json(handler, 202, {
+                "ticketId": ticket, "lane": "download", "state": "waiting",
+                "position": 1, "waiting": 1, "active": 0, "capacity": 1, "etaSeconds": 3,
+            }, method, gzip_encoding=bool(action.get("gzip")))
+            return
+        if action.get("status_503"):
+            with self.lock:
+                self.stream_log.append({
+                    "id": tr.id, "method": method, "status": 503,
+                    "request_range": headers.get("range"), "request_if_range": if_range,
+                    "request_token": token_header, "resume": resume,
+                })
+            self.send_json_error(handler, 503, "busy", "queue busy", method)
+            return
+
+        with self.lock:
             response_etag = action.get("etag", etag)
             if if_range and if_range != etag:
                 range_header = None
@@ -729,6 +818,10 @@ class FixtureServer:
                 out_headers["X-Download-Resume"] = next_token
             if out_ranged:
                 out_headers["Content-Range"] = f"bytes {start}-{end}/{tr.size}"
+            if action.get("gzip"):
+                out_body = gzip.compress(out_body, mtime=0)
+                out_headers["Content-Encoding"] = "gzip"
+                out_headers["Content-Length"] = str(len(out_body))
             log_entry = {
                 "id": tr.id,
                 "method": method,
@@ -743,6 +836,7 @@ class FixtureServer:
                 "next_token": next_token,
                 "downloaded": tr.downloads,
                 "drop": action.get("drop"),
+                "content_encoding": out_headers.get("Content-Encoding"),
             }
             self.stream_log.append(log_entry)
             drop = action.get("drop")
@@ -787,13 +881,24 @@ def opfs_init_script(*, fail_write_at: int = 0, fail_close: bool = False, no_pic
 (() => {{
   const cfg = {cfg};
   window.__opfs = {{
-    pickerCalls: [], createOpts: [], writeCalls: 0, closed: 0, aborted: 0, events: []
+    pickerCalls: [], createOpts: [], writeCalls: 0, closed: 0, aborted: 0, events: [],
+    order: [], pickerActive: null
   }};
+  try {{
+    const realFetch = window.fetch.bind(window);
+    window.fetch = (...args) => {{
+      const target = typeof args[0] === "string" ? args[0] : (args[0] && args[0].url) || "";
+      window.__opfs.order.push("fetch:" + target);
+      return realFetch(...args);
+    }};
+  }} catch (e) {{}}
   if (cfg.noPicker) {{
     window.showSaveFilePicker = undefined;
     return;
   }}
   window.showSaveFilePicker = async (opts) => {{
+    window.__opfs.order.push("picker");
+    window.__opfs.pickerActive = navigator.userActivation ? navigator.userActivation.isActive : null;
     window.__opfs.pickerCalls.push({{suggestedName: opts ? opts.suggestedName : null}});
     const dir = await navigator.storage.getDirectory();
     const handle = await dir.getFileHandle("out", {{create: true}});
@@ -837,6 +942,14 @@ URL_LOG_SCRIPT = """
   URL.createObjectURL = (blob) => { window.__urls.created++; return c(blob); };
   const r = URL.revokeObjectURL.bind(URL);
   URL.revokeObjectURL = (url) => { window.__urls.revoked++; return r(url); };
+})();
+"""
+
+SHORT_META_TIMEOUT_SCRIPT = """
+(() => {
+  const realSetTimeout = window.setTimeout.bind(window);
+  window.setTimeout = (fn, ms, ...args) =>
+    realSetTimeout(fn, Number(ms) >= 15000 ? 120 : ms, ...args);
 })();
 """
 
@@ -1196,6 +1309,15 @@ async def test_success_file_access_writes_verified_content(browser, fixture):
         assert harness["closed"] == 1 and harness["aborted"] == 0, harness
         assert harness["events"][-1] == "close" and all(not e.startswith("abort") for e in harness["events"]), harness
         assert harness["writeCalls"] >= 1
+        # Picker stays first inside the click handler for transient user
+        # activation, before queue/stream awaits.
+        order = harness["order"]
+        picker_pos = order.index("picker")
+        queue_calls = [i for i, e in enumerate(order)
+                       if e.startswith("fetch:") and f"/api/downloads/{tr.id}/queue" in e]
+        assert queue_calls, order
+        assert picker_pos < queue_calls[0], order
+        assert harness["pickerActive"] is True, harness["pickerActive"]
         assert await page.locator("#dlBtn").is_enabled()
         assert not await page.locator("#dlProgress").is_visible()
         stream = fixture.stream_requests(tr.id)
@@ -1275,6 +1397,7 @@ async def test_resume_same_offset_zero(browser, fixture):
         assert "range" not in first["headers"]
         assert second["headers"].get("range") == "bytes=0-", second["headers"]
         assert second["headers"].get("if-range") == tr.etag, second["headers"]
+        assert second["headers"].get("x-transfer-retry") == "1", second["headers"]
         token1 = stream_logs(fixture, tr.id)[0]["next_token"]
         assert token1 and second["headers"].get("x-download-resume") == token1, (token1, second["headers"])
         assert stream_logs(fixture, tr.id)[1]["status"] == 206
@@ -1643,6 +1766,200 @@ async def test_queue_wait_ui_compatibility(browser, fixture):
     print("ok existing queue UI/title/selectors work with encrypted download")
 
 
+async def test_retry_header_marked_on_first_retry(browser, fixture):
+    original = det(30_000, 1717)
+    tr = fixture.make_transfer(name="retry-marked.bin", data=original)
+    tr.stream_actions = [{"status_503": True}, {}]
+    ctx, page, logs, errors = await open_opfs_page(browser, fixture, tr)
+    try:
+        await run_opfs_download(page)
+        assert await opfs_read(page) == original
+        assert "SAVED" in (await page.locator("#toast").text_content())
+        stream = fixture.stream_requests(tr.id)
+        assert len(stream) == 2, stream
+        first, second = stream
+        assert "x-transfer-retry" not in first["headers"], first["headers"]
+        assert second["headers"].get("x-transfer-retry") == "1", second["headers"]
+        assert second["headers"].get("x-download-resume") == "new", second["headers"]
+        assert stream_logs(fixture, tr.id)[0]["status"] == 503
+        assert stream_logs(fixture, tr.id)[1]["status"] == 200
+        assert fixture.transfers[tr.id].downloads == 1
+        assert not errors, errors
+        state = await collect_page_state(page)
+        assert_no_secret_leak(fixture, tr.secret, logs, errors, state)
+    finally:
+        await ctx.close()
+    print("ok first retry before any stream response is marked X-Transfer-Retry: 1")
+
+
+async def test_proxy_gzip_json_and_strict_ciphertext_encoding(browser, fixture):
+    # 1. Browser auto-decodes proxy-gzipped info, queue acquire, stream 202
+    #    queue JSON, and queue poll JSON; the download still succeeds.
+    original = det(32_000, 1818)
+    tr = fixture.make_transfer(name="gzip-json.bin", data=original)
+    tr.gzip_info = True
+    tr.gzip_queue = True
+    tr.stream_actions = [{"status_202": True, "gzip": True}]
+    ctx, page, logs, errors = await open_opfs_page(browser, fixture, tr)
+    try:
+        await run_opfs_download(page)
+        assert await opfs_read(page) == original
+        assert "SAVED" in (await page.locator("#toast").text_content())
+        stream = fixture.stream_requests(tr.id)
+        assert len(stream) == 2, stream
+        slog = stream_logs(fixture, tr.id)
+        assert slog[0]["status"] == 202 and slog[0]["gzip"] is True, slog[0]
+        assert slog[1]["status"] == 200 and slog[1]["content_encoding"] is None, slog[1]
+        assert fixture.transfers[tr.id].downloads == 1
+        assert not errors, errors
+        state = await collect_page_state(page)
+        assert_no_secret_leak(fixture, tr.secret, logs, errors, state)
+    finally:
+        await ctx.close()
+
+    # 2. Compressed JSON is still limited by decoded size, even when the
+    #    compressed Content-Length is tiny.
+    tr_big = fixture.make_transfer(name="gzip-big-json.bin", data=b"x")
+    raw_info = fixture.info_json(tr_big)
+    raw_info["pad"] = "p" * 70000
+    raw_body = json_bytes(raw_info)
+    compressed = gzip.compress(raw_body, mtime=0)
+    assert len(raw_body) > MAX_INFO_BODY
+    assert len(compressed) < MAX_INFO_BODY
+    tr_big.info_raw_bytes = raw_body
+    tr_big.gzip_info = True
+    ctx, page, logs, errors = await make_page(browser)
+    try:
+        await page.goto(link_for(fixture, tr_big))
+        assert not await wait_ready_or_error(page)
+        assert len(fixture.info_requests(tr_big.id)) == 1
+        assert len(fixture.manifest_requests(tr_big.id)) == 0
+        assert len(fixture.queue_acquire_requests(tr_big.id)) == 0
+        assert not errors, errors
+        state = await collect_page_state(page)
+        assert_no_secret_leak(fixture, tr_big.secret, logs, errors, state)
+    finally:
+        await ctx.close()
+
+    # 3. Ciphertext manifest must still reject Content-Encoding strictly.
+    tr_man = fixture.make_transfer(name="gzip-manifest.bin", data=det(4096, 1919))
+    tr_man.manifest_gzip = True
+    ctx, page, logs, errors = await make_page(browser)
+    try:
+        await page.goto(link_for(fixture, tr_man))
+        assert not await wait_ready_or_error(page)
+        assert len(fixture.manifest_requests(tr_man.id)) == 1
+        assert len(fixture.queue_acquire_requests(tr_man.id)) == 0
+        assert len(fixture.stream_requests(tr_man.id)) == 0
+        assert not errors, errors
+        state = await collect_page_state(page)
+        assert_no_secret_leak(fixture, tr_man.secret, logs, errors, state)
+    finally:
+        await ctx.close()
+
+    # 4. Encrypted stream must still reject Content-Encoding strictly,
+    #    aborting without touching the old file.
+    tr_stream = fixture.make_transfer(name="gzip-stream.bin", data=det(25_000, 2020))
+    tr_stream.stream_actions = [{"gzip": True}]
+    old = b"OLD STREAM GZIP CONTENT"
+    ctx, page, logs, errors = await open_opfs_page(browser, fixture, tr_stream, old_content=old)
+    try:
+        await run_opfs_download(page)
+        toast = await page.locator("#toast").text_content()
+        assert re.search(r"FAILED|ABORTED|ERROR", toast, re.I), toast
+        assert "SAVED" not in toast and "DOWNLOAD STARTED" not in toast
+        harness = await page.evaluate("() => window.__opfs")
+        assert harness["closed"] == 0 and harness["aborted"] == 1, harness
+        assert await opfs_read(page) == old
+        assert stream_logs(fixture, tr_stream.id)[0]["content_encoding"] == "gzip"
+        assert fixture.transfers[tr_stream.id].downloads == 1
+        assert not errors, errors
+        state = await collect_page_state(page)
+        assert_no_secret_leak(fixture, tr_stream.secret, logs, errors, state)
+    finally:
+        await ctx.close()
+    print("ok proxy-gzip JSON accepted with decoded limit; manifest/stream Content-Encoding still rejected")
+
+
+async def test_metadata_transport_errors_distinct_from_damage(browser, fixture):
+    # Offline / connection dropped while fetching info.
+    tr_off = fixture.make_transfer(name="offline-info.bin", data=b"offline")
+    tr_off.info_network_error = True
+    ctx, page, logs, errors = await make_page(browser)
+    try:
+        await page.goto(link_for(fixture, tr_off))
+        assert not await wait_ready_or_error(page)
+        text = await page.locator("body").inner_text()
+        assert re.search(r"connection|network|reach|offline", text, re.I), text
+        assert not re.search(r"damaged|verify this transfer", text, re.I), text
+        assert len(fixture.info_requests(tr_off.id)) >= 1
+        assert len(fixture.manifest_requests(tr_off.id)) == 0
+        assert len(fixture.queue_acquire_requests(tr_off.id)) == 0
+        assert not errors, errors
+        state = await collect_page_state(page)
+        assert state["hash"] == ""
+        assert_no_secret_leak(fixture, tr_off.secret, logs, errors, state)
+    finally:
+        await ctx.close()
+
+    # Offline while fetching manifest: still transport, not damaged data.
+    tr_moff = fixture.make_transfer(name="offline-manifest.bin", data=b"offline-manifest")
+    tr_moff.manifest_network_error = True
+    ctx, page, logs, errors = await make_page(browser)
+    try:
+        await page.goto(link_for(fixture, tr_moff))
+        assert not await wait_ready_or_error(page)
+        text = await page.locator("body").inner_text()
+        assert re.search(r"connection|network|reach|offline", text, re.I), text
+        assert not re.search(r"damaged|verify this transfer", text, re.I), text
+        assert len(fixture.info_requests(tr_moff.id)) >= 1
+        assert len(fixture.manifest_requests(tr_moff.id)) >= 1
+        assert len(fixture.queue_acquire_requests(tr_moff.id)) == 0
+        assert not errors, errors
+        state = await collect_page_state(page)
+        assert_no_secret_leak(fixture, tr_moff.secret, logs, errors, state)
+    finally:
+        await ctx.close()
+
+    # Metadata timeout (fetchBounded 20s timer shortened in this page).
+    tr_timeout = fixture.make_transfer(name="timeout-info.bin", data=b"timeout")
+    tr_timeout.info_delay = 0.45
+    ctx, page, logs, errors = await make_page(browser, [SHORT_META_TIMEOUT_SCRIPT])
+    try:
+        await page.goto(link_for(fixture, tr_timeout))
+        assert not await wait_ready_or_error(page)
+        text = await page.locator("body").inner_text()
+        assert re.search(r"timed out|timeout", text, re.I), text
+        assert not re.search(r"damaged|verify this transfer", text, re.I), text
+        assert len(fixture.info_requests(tr_timeout.id)) >= 1
+        assert len(fixture.manifest_requests(tr_timeout.id)) == 0
+        assert len(fixture.queue_acquire_requests(tr_timeout.id)) == 0
+        assert not errors, errors
+        state = await collect_page_state(page)
+        assert_no_secret_leak(fixture, tr_timeout.secret, logs, errors, state)
+    finally:
+        await ctx.close()
+
+    tr_mtimeout = fixture.make_transfer(name="timeout-manifest.bin", data=b"timeout-manifest")
+    tr_mtimeout.manifest_delay = 0.45
+    ctx, page, logs, errors = await make_page(browser, [SHORT_META_TIMEOUT_SCRIPT])
+    try:
+        await page.goto(link_for(fixture, tr_mtimeout))
+        assert not await wait_ready_or_error(page)
+        text = await page.locator("body").inner_text()
+        assert re.search(r"timed out|timeout", text, re.I), text
+        assert not re.search(r"damaged|verify this transfer", text, re.I), text
+        assert len(fixture.info_requests(tr_mtimeout.id)) >= 1
+        assert len(fixture.manifest_requests(tr_mtimeout.id)) >= 1
+        assert len(fixture.queue_acquire_requests(tr_mtimeout.id)) == 0
+        assert not errors, errors
+        state = await collect_page_state(page)
+        assert_no_secret_leak(fixture, tr_mtimeout.secret, logs, errors, state)
+    finally:
+        await ctx.close()
+    print("ok metadata offline/timeout shows transport failure distinct from damaged data")
+
+
 async def main() -> None:
     if not D_HTML.is_file() or not APP_DOWNLOAD_JS.is_file():
         print("FAIL: missing web/d.html or web/app_download.js")
@@ -1653,25 +1970,34 @@ async def main() -> None:
         print(f"FAIL: missing browser test dependency playwright: {exc}")
         raise SystemExit(1)
 
+    selected = [a for a in sys.argv[1:] if a and not a.startswith("-")]
     fixture = FixtureServer()
     try:
         async with async_playwright() as pw:
             browser = await pw.chromium.launch(headless=True)
             try:
-                await test_page_contract(browser, fixture)
-                await test_link_ready_selectors_and_no_secret_leak(browser, fixture)
-                await test_missing_invalid_keys_and_unsupported(browser, fixture)
-                await test_unsafe_names_sanitized_and_xss_safe(browser, fixture)
-                await test_success_file_access_writes_verified_content(browser, fixture)
-                await test_blob_fallback_on_disk_multipart_independent_hash(browser, fixture)
-                await test_resume_same_offset_zero(browser, fixture)
-                await test_resume_middle_from_verified_part_boundary(browser, fixture)
-                await test_resume_200_instead_of_206_aborts(browser, fixture)
-                await test_resume_etag_change_aborts(browser, fixture)
-                await test_bad_hash_and_write_error_abort(browser, fixture)
-                await test_manifest_auth_bounds_and_large_preflight(browser, fixture)
-                await test_missing_or_downgraded_api(browser, fixture)
-                await test_queue_wait_ui_compatibility(browser, fixture)
+                tests = [
+                    test_page_contract,
+                    test_link_ready_selectors_and_no_secret_leak,
+                    test_missing_invalid_keys_and_unsupported,
+                    test_unsafe_names_sanitized_and_xss_safe,
+                    test_success_file_access_writes_verified_content,
+                    test_blob_fallback_on_disk_multipart_independent_hash,
+                    test_resume_same_offset_zero,
+                    test_resume_middle_from_verified_part_boundary,
+                    test_resume_200_instead_of_206_aborts,
+                    test_resume_etag_change_aborts,
+                    test_bad_hash_and_write_error_abort,
+                    test_manifest_auth_bounds_and_large_preflight,
+                    test_missing_or_downgraded_api,
+                    test_queue_wait_ui_compatibility,
+                    test_retry_header_marked_on_first_retry,
+                    test_proxy_gzip_json_and_strict_ciphertext_encoding,
+                    test_metadata_transport_errors_distinct_from_damage,
+                ]
+                for fn in tests:
+                    if not selected or any(s in fn.__name__ for s in selected):
+                        await fn(browser, fixture)
             finally:
                 await browser.close()
     finally:
