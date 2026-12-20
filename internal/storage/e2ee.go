@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -130,7 +131,7 @@ func (s *Store) CreateTransferWithID(id string, count, expiryDays int, mode stri
 	if err != nil {
 		return nil, "", err
 	}
-	if err := os.MkdirAll(s.BlobDir(id), 0755); err != nil {
+	if err := s.ensureTransferDir(id); err != nil {
 		s.db.Exec(`DELETE FROM transfers WHERE id=?`, id)
 		return nil, "", err
 	}
@@ -189,8 +190,9 @@ func (s *Store) IsExpired(t *Transfer) bool {
 	return s.clock().Unix() > t.ExpiresAt
 }
 
-func (s *Store) TouchTransfer(id string) {
-	s.db.Exec(`UPDATE transfers SET updated_at=? WHERE id=?`, s.clock().Unix(), id)
+func (s *Store) TouchTransfer(id string) error {
+	_, err := s.db.Exec(`UPDATE transfers SET updated_at=? WHERE id=?`, s.clock().Unix(), id)
+	return err
 }
 
 func (s *Store) ListParts(transferID string) ([]Part, error) {
@@ -226,10 +228,12 @@ func (s *Store) GetPart(transferID string, partNo int) (*Part, error) {
 }
 
 // AddPart records an immutable ciphertext part. The caller must have synced
-// and renamed the blob before committing this row.
+// and renamed the blob before committing this row. Only the canonical blob
+// path for the transfer/part is accepted.
 func (s *Store) AddPart(transferID string, partNo int, storedSize int64, sha256Hex, path string) error {
-	if partNo < 1 || storedSize <= 0 || !isHex64(sha256Hex) {
-		return ErrCorrupt
+	if partNo < 1 || storedSize <= 0 || !isHex64(sha256Hex) || !isTransferID(transferID) ||
+		path != s.PartPath(transferID, partNo) {
+		return fmt.Errorf("%w: invalid part metadata", ErrCorrupt)
 	}
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -304,9 +308,201 @@ func isHex64(s string) bool {
 	return true
 }
 
+func partFileName(partNo int) string { return fmt.Sprintf("part-%06d", partNo) }
+
+func (s *Store) partRelPath(transferID string, partNo int) string {
+	return filepath.Join(transferID, partFileName(partNo))
+}
+
+func (s *Store) ensureTransferDir(id string) error {
+	if s.blobs == nil {
+		return errors.New("blob root is closed")
+	}
+	if !isTransferID(id) {
+		return fmt.Errorf("%w: invalid transfer id", ErrCorrupt)
+	}
+	info, err := s.blobs.Lstat(id)
+	if err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return fmt.Errorf("%w: unsafe transfer directory", ErrCorrupt)
+		}
+		return nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return s.blobs.Mkdir(id, 0755)
+}
+
+func (s *Store) checkTransferDir(id string) error {
+	if s.blobs == nil {
+		return errors.New("blob root is closed")
+	}
+	if !isTransferID(id) {
+		return fmt.Errorf("%w: invalid transfer id", ErrCorrupt)
+	}
+	info, err := s.blobs.Lstat(id)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("%w: transfer directory missing", ErrCorrupt)
+		}
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("%w: unsafe transfer directory", ErrCorrupt)
+	}
+	return nil
+}
+
+// StatPart returns metadata for a canonical part blob without following a
+// symlink or escaping the blobs root.
+func (s *Store) StatPart(transferID string, partNo int) (os.FileInfo, error) {
+	if err := s.checkTransferDir(transferID); err != nil {
+		return nil, err
+	}
+	info, err := s.blobs.Lstat(s.partRelPath(transferID, partNo))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("%w: part missing", ErrCorrupt)
+		}
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: unsafe part file", ErrCorrupt)
+	}
+	return info, nil
+}
+
+// OpenPart opens a canonical part blob through os.Root. It rejects symlinks and
+// escapes, and verifies the opened file is the same regular file inspected by
+// Lstat so a concurrent swap cannot redirect the read.
+func (s *Store) OpenPart(transferID string, partNo int) (*os.File, error) {
+	info, err := s.StatPart(transferID, partNo)
+	if err != nil {
+		return nil, err
+	}
+	f, err := s.blobs.Open(s.partRelPath(transferID, partNo))
+	if err != nil {
+		return nil, err
+	}
+	finfo, err := f.Stat()
+	if err != nil || !finfo.Mode().IsRegular() || finfo.Size() != info.Size() || !os.SameFile(info, finfo) {
+		f.Close()
+		if err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w: part changed during open", ErrCorrupt)
+	}
+	return f, nil
+}
+
+// CreatePartTemp creates an exclusive temporary part file inside the verified
+// transfer directory using the bounded blob root.
+func (s *Store) CreatePartTemp(transferID string) (*os.File, string, error) {
+	if err := s.checkTransferDir(transferID); err != nil {
+		return nil, "", err
+	}
+	for i := 0; i < 10; i++ {
+		var b [12]byte
+		if _, err := rand.Read(b[:]); err != nil {
+			return nil, "", err
+		}
+		name := "part-" + hex.EncodeToString(b[:]) + ".tmp"
+		rel := filepath.Join(transferID, name)
+		f, err := s.blobs.OpenFile(rel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+		if errors.Is(err, os.ErrExist) {
+			continue
+		}
+		if err != nil {
+			return nil, "", err
+		}
+		return f, rel, nil
+	}
+	return nil, "", errors.New("could not create temporary part file")
+}
+
+func (s *Store) validTempRel(transferID, rel string) bool {
+	if s.blobs == nil || !isTransferID(transferID) || rel == "" || filepath.IsAbs(rel) {
+		return false
+	}
+	if filepath.Clean(rel) != rel {
+		return false
+	}
+	dir, base := filepath.Split(rel)
+	if filepath.Clean(dir) != transferID || strings.ContainsAny(base, `/\`) {
+		return false
+	}
+	return strings.HasPrefix(base, "part-") && strings.HasSuffix(base, ".tmp")
+}
+
+// RemovePartTemp removes a store-created temporary part file through the root.
+func (s *Store) RemovePartTemp(tempRel string) error {
+	id := filepath.Dir(tempRel)
+	if !s.validTempRel(id, tempRel) {
+		return fmt.Errorf("%w: invalid temporary part path", ErrCorrupt)
+	}
+	err := s.blobs.Remove(tempRel)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+// CommitPartTemp atomically publishes a temporary part to its canonical leaf,
+// refusing to replace a symlink or non-regular destination.
+func (s *Store) CommitPartTemp(transferID, tempRel string, partNo int) error {
+	if err := s.checkTransferDir(transferID); err != nil {
+		return err
+	}
+	if !s.validTempRel(transferID, tempRel) {
+		return fmt.Errorf("%w: invalid temporary part path", ErrCorrupt)
+	}
+	finalRel := s.partRelPath(transferID, partNo)
+	if info, err := s.blobs.Lstat(finalRel); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return fmt.Errorf("%w: unsafe part destination", ErrCorrupt)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	// Go 1.24's os.Root has no Rename method. Parent and destination leaves
+	// were checked through the root immediately above; the paths are canonical
+	// relative paths under the trusted blob directory.
+	if err := s.checkTransferDir(transferID); err != nil {
+		return err
+	}
+	if err := os.Rename(s.blobAbsPath(tempRel), s.blobAbsPath(finalRel)); err != nil {
+		return err
+	}
+	if d, err := s.blobs.Open(transferID); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
+}
+
+func (s *Store) blobAbsPath(rel string) string {
+	return filepath.Join(s.dir, "blobs", rel)
+}
+
+// RemovePart removes a canonical part blob during rollback.
+func (s *Store) RemovePart(transferID string, partNo int) error {
+	if s.blobs == nil || !isTransferID(transferID) {
+		return fmt.Errorf("%w: invalid transfer id", ErrCorrupt)
+	}
+	err := s.blobs.Remove(s.partRelPath(transferID, partNo))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
 // ValidateReady checks that a ready transfer has a manifest, a strong ETag,
-// sequential part metadata, and blobs on disk with the recorded byte lengths.
-// It never infers ready state from blobs alone.
+// sequential part metadata, and canonical blobs on disk with the recorded byte
+// lengths and no symlink traversal. It never infers ready state from blobs
+// alone. Per-part ciphertext hashes are verified once at Complete; ValidateReady
+// and GET intentionally check sizes/metadata only to avoid re-hashing every
+// blob on each metadata or stream request (the client verifies hashes/ETag).
 func (s *Store) ValidateReady(id string) (*Transfer, []Part, error) {
 	t, err := s.GetTransfer(id)
 	if err != nil {
@@ -329,19 +525,16 @@ func (s *Store) ValidateReady(id string) (*Transfer, []Part, error) {
 	if len(parts) != t.Count {
 		return t, nil, ErrCorrupt
 	}
-	blobDir := filepath.Clean(s.BlobDir(id))
 	var total int64
 	for i, p := range parts {
 		if p.PartNo != i+1 || p.StoredSize < MinRecordSize || !isHex64(p.SHA256) {
 			return t, nil, ErrCorrupt
 		}
-		clean := filepath.Clean(p.Path)
-		rel, rerr := filepath.Rel(blobDir, clean)
-		if rerr != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
+		if p.Path != s.PartPath(id, p.PartNo) {
 			return t, nil, ErrCorrupt
 		}
-		info, serr := os.Stat(clean)
-		if serr != nil || !info.Mode().IsRegular() || info.Size() != p.StoredSize {
+		info, serr := s.StatPart(id, p.PartNo)
+		if serr != nil || info.Size() != p.StoredSize {
 			return t, nil, ErrCorrupt
 		}
 		total += p.StoredSize
@@ -387,7 +580,54 @@ func (s *Store) DeleteTransfer(id string) error {
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	return os.RemoveAll(s.BlobDir(id))
+	return s.removeTransferDir(id)
+}
+
+func (s *Store) removeTransferDir(id string) error {
+	if s.blobs == nil || !isTransferID(id) {
+		return nil
+	}
+	info, err := s.blobs.Lstat(id)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return s.blobs.Remove(id)
+	}
+	// Go 1.24's os.Root has no RemoveAll; walk through Root.FS and remove every
+	// entry via Root.Remove so symlinks or replaced paths cannot escape.
+	var files, dirs []string
+	err = fs.WalkDir(s.blobs.FS(), id, func(p string, d fs.DirEntry, werr error) error {
+		if werr != nil {
+			if errors.Is(werr, fs.ErrNotExist) {
+				return nil
+			}
+			return werr
+		}
+		if d.IsDir() {
+			dirs = append(dirs, filepath.FromSlash(p))
+		} else {
+			files = append(files, filepath.FromSlash(p))
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	for _, p := range files {
+		if rerr := s.blobs.Remove(p); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+			return rerr
+		}
+	}
+	for i := len(dirs) - 1; i >= 0; i-- {
+		if rerr := s.blobs.Remove(dirs[i]); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+			return rerr
+		}
+	}
+	return nil
 }
 
 func (s *Store) ListTransfers() ([]Transfer, error) {
@@ -409,5 +649,5 @@ func (s *Store) ListTransfers() ([]Transfer, error) {
 
 // PartPath returns the canonical immutable blob path for a part.
 func (s *Store) PartPath(transferID string, partNo int) string {
-	return filepath.Join(s.BlobDir(transferID), fmt.Sprintf("part-%06d", partNo))
+	return filepath.Join(s.BlobDir(transferID), partFileName(partNo))
 }

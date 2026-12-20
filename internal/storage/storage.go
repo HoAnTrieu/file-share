@@ -43,6 +43,7 @@ func (r CleanupResult) Total() int { return r.Expired + r.Stale + r.Orphans }
 type Store struct {
 	db       *sql.DB
 	dir      string
+	blobs    *os.Root
 	short    int
 	now      func() time.Time
 	diskFree func(string) (int64, error)
@@ -61,21 +62,44 @@ func Open(dataDir string, shortExpiry int) (*Store, error) {
 	if err := checkSchema(dbPath); err != nil {
 		return nil, err
 	}
-	blobDir := filepath.Join(dataDir, "blobs")
-	if err := os.MkdirAll(blobDir, 0755); err != nil {
+	// dataDir is trusted application storage; derive a bounded os.Root for the
+	// blobs tree and verify the parent/child components are real directories.
+	base, err := os.OpenRoot(dataDir)
+	if err != nil {
+		return nil, err
+	}
+	info, lerr := base.Lstat("blobs")
+	if errors.Is(lerr, os.ErrNotExist) {
+		if err := base.Mkdir("blobs", 0755); err != nil {
+			base.Close()
+			return nil, err
+		}
+	} else if lerr != nil {
+		base.Close()
+		return nil, lerr
+	} else if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		base.Close()
+		return nil, errors.New("blob directory is not a safe directory")
+	}
+	blobRoot, err := base.OpenRoot("blobs")
+	base.Close()
+	if err != nil {
 		return nil, err
 	}
 	db, err := sql.Open("sqlite", dbPath+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)")
 	if err != nil {
+		blobRoot.Close()
 		return nil, err
 	}
 	if err := migrate(db); err != nil {
 		db.Close()
+		blobRoot.Close()
 		return nil, err
 	}
 	return &Store{
 		db:       db,
 		dir:      dataDir,
+		blobs:    blobRoot,
 		short:    shortExpiry,
 		now:      time.Now,
 		diskFree: diskFreeBytes,
@@ -170,7 +194,17 @@ func migrate(db *sql.DB) error {
 	return tx.Commit()
 }
 
-func (s *Store) Close() error { return s.db.Close() }
+func (s *Store) Close() error {
+	var err error
+	if s.blobs != nil {
+		err = s.blobs.Close()
+		s.blobs = nil
+	}
+	if derr := s.db.Close(); err == nil {
+		err = derr
+	}
+	return err
+}
 
 func (s *Store) BlobDir(id string) string { return filepath.Join(s.dir, "blobs", id) }
 

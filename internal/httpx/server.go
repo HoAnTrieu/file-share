@@ -284,11 +284,13 @@ func (s *Server) handleQueueTicket(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAdminUploads(w http.ResponseWriter, r *http.Request) {
-	if s.cfg.AdminToken != "" {
-		if !s.adminAuthorized(r) {
-			jsonErr(w, "unauthorized", "admin token required", 401)
-			return
-		}
+	if s.cfg.AdminToken == "" {
+		jsonErr(w, "forbidden", "admin interface disabled", http.StatusForbidden)
+		return
+	}
+	if !s.adminAuthorized(r) {
+		jsonErr(w, "unauthorized", "admin token required", 401)
+		return
 	}
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", 405)
@@ -319,6 +321,9 @@ func (s *Server) handleAdminUploads(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) adminAuthorized(r *http.Request) bool {
+	if s.cfg.AdminToken == "" {
+		return false
+	}
 	return subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+s.cfg.AdminToken)) == 1
 }
 

@@ -225,7 +225,9 @@ func TestCleanupKeepsRecentIncompleteUpload(t *testing.T) {
 	st, _ := newTestStore(t, fixed)
 	u, _, _ := st.CreateTransfer(1, 7, "off")
 	addPartFile(t, st, u.ID, 1, 100)
-	st.TouchTransfer(u.ID)
+	if err := st.TouchTransfer(u.ID); err != nil {
+		t.Fatal(err)
+	}
 	st.now = func() time.Time { return fixed }
 	res, err := st.Cleanup(fixed)
 	if err != nil {

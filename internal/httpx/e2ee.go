@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"strconv"
@@ -299,8 +300,20 @@ func (s *Server) admitPart(w http.ResponseWriter, r *http.Request, id string, pa
 	s.syncQueue()
 	// Mark activity before reading the body so a long part upload cannot be
 	// mistaken for a stale session by the janitor.
-	s.st.TouchTransfer(id)
+	if err := s.st.TouchTransfer(id); err != nil {
+		slog.Debug("touch transfer failed")
+	}
 	return qs.TicketID, release
+}
+
+// touchUploadActivity refreshes queue activity and reports storage touch
+// failures only as sanitized debug (never raw ids, tokens, paths or SQL text).
+func (s *Server) touchUploadActivity(id, ticket string) {
+	if s.q.TouchUpload(ticket) {
+		if err := s.st.TouchTransfer(id); err != nil {
+			slog.Debug("touch transfer failed")
+		}
+	}
 }
 
 type timedWriter struct {
@@ -396,14 +409,16 @@ func (s *Server) uploadPart(w http.ResponseWriter, r *http.Request, id string, p
 	}
 	defer releasePart()
 
-	dir := s.st.BlobDir(id)
-	tmp, err := os.CreateTemp(dir, "part-*.tmp")
+	tmp, tmpRel, err := s.st.CreatePartTemp(id)
 	if err != nil {
+		if errors.Is(err, storage.ErrCorrupt) {
+			jsonErr(w, "corrupt_transfer", "unsafe storage path", 409)
+			return
+		}
 		jsonErr(w, "insufficient_storage", err.Error(), 507)
 		return
 	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
+	defer s.st.RemovePartTemp(tmpRel)
 	r.Body = http.MaxBytesReader(w, r.Body, maxRecord)
 	h := newHasher()
 	buf := make([]byte, 64*1024)
@@ -413,9 +428,7 @@ func (s *Server) uploadPart(w http.ResponseWriter, r *http.Request, id string, p
 		Reader: r.Body, controller: controller, limit: limit,
 		nextTouch: time.Now().Add(20 * time.Second),
 		touch: func() {
-			if s.q.TouchUpload(ticket) {
-				s.st.TouchTransfer(id)
-			}
+			s.touchUploadActivity(id, ticket)
 		},
 	}
 	defer func() {
@@ -502,8 +515,8 @@ func (s *Server) uploadPart(w http.ResponseWriter, r *http.Request, id string, p
 	}
 	if existing, err := s.st.GetPart(id, partNo); err == nil {
 		if existing.StoredSize == written && existing.SHA256 == checksum {
-			info, statErr := os.Stat(existing.Path)
-			if statErr != nil || !info.Mode().IsRegular() || info.Size() != existing.StoredSize {
+			info, statErr := s.st.StatPart(id, partNo)
+			if statErr != nil || info.Size() != existing.StoredSize {
 				jsonErr(w, "corrupt_part", "stored part missing or truncated", 409)
 				return
 			}
@@ -517,18 +530,16 @@ func (s *Server) uploadPart(w http.ResponseWriter, r *http.Request, id string, p
 		return
 	}
 	finalPath := s.st.PartPath(id, partNo)
-	if err := os.Rename(tmpName, finalPath); err != nil {
+	if err := s.st.CommitPartTemp(id, tmpRel, partNo); err != nil {
+		if errors.Is(err, storage.ErrCorrupt) {
+			jsonErr(w, "corrupt_part", "unsafe part destination", 409)
+			return
+		}
 		jsonErr(w, "insufficient_storage", err.Error(), 507)
 		return
 	}
-	// Best-effort directory sync so the rename is durable before the metadata
-	// commit. Platforms that cannot sync directories simply skip this step.
-	if d, derr := os.Open(dir); derr == nil {
-		_ = d.Sync()
-		_ = d.Close()
-	}
 	if err := s.st.AddPart(id, partNo, written, checksum, finalPath); err != nil {
-		os.Remove(finalPath)
+		_ = s.st.RemovePart(id, partNo)
 		jsonErr(w, "server_error", err.Error(), 500)
 		return
 	}
@@ -625,14 +636,29 @@ func (s *Server) completeUpload(w http.ResponseWriter, r *http.Request, id strin
 		if r.Context().Err() != nil {
 			return false
 		}
-		if ticket == "" {
-			return true
-		}
 		qs, qerr := s.q.AcquireUploadTicket(id, logicalTotal, ticket)
-		if qerr != nil || qs.State != string(queue.StateActive) || !s.q.TouchUpload(ticket) {
+		if errors.Is(qerr, queue.ErrQueueFull) {
+			queueFull(w)
+			return false
+		}
+		if errors.Is(qerr, queue.ErrNotFound) {
 			jsonErr(w, "conflict", "upload ticket expired", 409)
 			return false
 		}
+		if qerr != nil {
+			jsonErr(w, "server_error", qerr.Error(), 500)
+			return false
+		}
+		if qs.State != string(queue.StateActive) {
+			s.syncQueue()
+			jsonErr(w, "conflict", "upload is waiting in queue", 409)
+			return false
+		}
+		if !s.q.TouchUpload(qs.TicketID) {
+			jsonErr(w, "conflict", "upload ticket expired", 409)
+			return false
+		}
+		ticket = qs.TicketID
 		return true
 	}
 	if !checkTicket() {
@@ -657,13 +683,14 @@ func (s *Server) completeUpload(w http.ResponseWriter, r *http.Request, id strin
 			return
 		}
 		if p.PartNo != i+1 || p.StoredSize < storage.MinRecordSize ||
-			p.StoredSize > maxRecord || len(p.SHA256) != 64 {
+			p.StoredSize > maxRecord || len(p.SHA256) != 64 ||
+			p.Path != s.st.PartPath(id, p.PartNo) {
 			jsonErr(w, "corrupt_part", "invalid part metadata", 409)
 			return
 		}
-		f, err := os.Open(p.Path)
+		f, err := s.st.OpenPart(id, p.PartNo)
 		if err != nil {
-			jsonErr(w, "corrupt_part", "stored part missing", 409)
+			jsonErr(w, "corrupt_part", "stored part missing or unsafe", 409)
 			return
 		}
 		info, serr := f.Stat()
@@ -733,7 +760,7 @@ func (s *Server) deleteUpload(w http.ResponseWriter, r *http.Request, id string)
 		jsonErr(w, "server_error", err.Error(), 500)
 		return
 	}
-	authorized := s.cfg.AdminToken != "" && s.adminAuthorized(r)
+	authorized := s.adminAuthorized(r)
 	if !authorized && !s.st.VerifyWriteToken(u, r.Header.Get("X-Write-Token")) {
 		jsonErr(w, "forbidden", "invalid write token", http.StatusForbidden)
 		return
