@@ -21,7 +21,18 @@ type Config struct {
 	MaxUploads      int
 	MaxDownloads    int
 	Version         string
-	CompressionMode string // "auto" enables optional gzip uploads; default is off.
+	CompressionMode string // off, auto or force
+}
+
+// CompressionMode defaults to auto only when COMPRESS wasn't supplied.
+func CompressionMode(value string, set bool) string {
+	if !set {
+		return "auto"
+	}
+	if value == "auto" || value == "force" {
+		return value
+	}
+	return "off"
 }
 
 // EnvInt returns an environment integer clamped to [min,max], or def when the

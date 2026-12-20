@@ -218,6 +218,37 @@ func TestAddPartAndAddEncodedPartRoundtrip(t *testing.T) {
 	}
 }
 
+func TestUploadPolicyReopen(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"off", "auto", "force"} {
+		if _, err := st.CreateUploadWithMode(mode, "file", 100, "image/png", 1, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st, err = Open(dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	uploads, err := st.ListUploads()
+	if err != nil || len(uploads) != 3 {
+		t.Fatalf("uploads: %v %v", uploads, err)
+	}
+	for _, u := range uploads {
+		item, err := st.GetUpload(u.ID)
+		if err != nil || item.CompressionMode != u.ID || u.CompressionMode != u.ID {
+			t.Fatalf("policy: %+v %+v %v", u, item, err)
+		}
+	}
+}
+
 func TestAddEncodedPartDefaults(t *testing.T) {
 	fixed := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 	st, _ := newTestStore(t, fixed)

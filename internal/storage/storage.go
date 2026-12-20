@@ -28,18 +28,19 @@ var ErrDownloadLimit = errors.New("download limit reached")
 func ValidExpiryDays(d int) bool { return d == 1 || d == 3 || d == 7 }
 
 type Upload struct {
-	ID            string
-	Name          string
-	Size          int64
-	MIME          string
-	CreatedAt     int64
-	ExpiresAt     int64
-	ExpiryDays    int
-	UpdatedAt     int64
-	DownloadCount int64
-	DownloadLimit int64
-	Status        string
-	Checksum      string
+	ID              string
+	Name            string
+	Size            int64
+	MIME            string
+	CreatedAt       int64
+	ExpiresAt       int64
+	ExpiryDays      int
+	UpdatedAt       int64
+	DownloadCount   int64
+	DownloadLimit   int64
+	CompressionMode string
+	Status          string
+	Checksum        string
 }
 
 // EncodingRaw is the encoding label stored for plain, unprocessed parts.
@@ -116,6 +117,7 @@ func migrate(db *sql.DB) error {
 			updated_at INTEGER NOT NULL DEFAULT 0,
 			download_count INTEGER NOT NULL DEFAULT 0,
 			download_limit INTEGER NOT NULL DEFAULT 0,
+			compression_mode TEXT NOT NULL DEFAULT 'off',
 			status TEXT NOT NULL,
 			checksum TEXT
 		);`,
@@ -205,6 +207,10 @@ func (s *Store) CreateUpload(name string, size int64, mime string, expiryDays in
 }
 
 func (s *Store) CreateUploadWithID(id, name string, size int64, mime string, expiryDays int) (*Upload, error) {
+	return s.CreateUploadWithMode(id, name, size, mime, expiryDays, "off")
+}
+
+func (s *Store) CreateUploadWithMode(id, name string, size int64, mime string, expiryDays int, mode string) (*Upload, error) {
 	if !ValidExpiryDays(expiryDays) {
 		return nil, ErrInvalidExpiry
 	}
@@ -216,20 +222,21 @@ func (s *Store) CreateUploadWithID(id, name string, size int64, mime string, exp
 		expires = now + int64(expiryDays)*24*3600
 	}
 	u := &Upload{
-		ID:         id,
-		Name:       name,
-		Size:       size,
-		MIME:       mime,
-		CreatedAt:  now,
-		ExpiresAt:  expires,
-		ExpiryDays: expiryDays,
-		UpdatedAt:  now,
-		Status:     "uploading",
+		ID:              id,
+		Name:            name,
+		Size:            size,
+		MIME:            mime,
+		CreatedAt:       now,
+		ExpiresAt:       expires,
+		ExpiryDays:      expiryDays,
+		UpdatedAt:       now,
+		Status:          "uploading",
+		CompressionMode: mode,
 	}
 	_, err := s.db.Exec(`INSERT INTO uploads
-		(id,name,size,mime,created_at,expires_at,expiry_days,updated_at,status)
-		VALUES (?,?,?,?,?,?,?,?,?)`,
-		u.ID, u.Name, u.Size, u.MIME, u.CreatedAt, u.ExpiresAt, u.ExpiryDays, u.UpdatedAt, u.Status)
+		(id,name,size,mime,created_at,expires_at,expiry_days,updated_at,status,compression_mode)
+		VALUES (?,?,?,?,?,?,?,?,?,?)`,
+		u.ID, u.Name, u.Size, u.MIME, u.CreatedAt, u.ExpiresAt, u.ExpiryDays, u.UpdatedAt, u.Status, mode)
 	if err != nil {
 		return nil, err
 	}
@@ -239,13 +246,13 @@ func (s *Store) CreateUploadWithID(id, name string, size int64, mime string, exp
 	return u, nil
 }
 
-const uploadColumns = `id,name,size,mime,created_at,expires_at,expiry_days,updated_at,download_count,download_limit,status,checksum`
+const uploadColumns = `id,name,size,mime,created_at,expires_at,expiry_days,updated_at,download_count,download_limit,status,checksum,compression_mode`
 
 func scanUpload(scan func(...any) error) (*Upload, error) {
 	u := &Upload{}
 	var checksum sql.NullString
 	if err := scan(&u.ID, &u.Name, &u.Size, &u.MIME, &u.CreatedAt, &u.ExpiresAt,
-		&u.ExpiryDays, &u.UpdatedAt, &u.DownloadCount, &u.DownloadLimit, &u.Status, &checksum); err != nil {
+		&u.ExpiryDays, &u.UpdatedAt, &u.DownloadCount, &u.DownloadLimit, &u.Status, &checksum, &u.CompressionMode); err != nil {
 		return nil, err
 	}
 	if checksum.Valid {
@@ -605,16 +612,11 @@ func (s *Store) ListUploads() ([]Upload, error) {
 	defer rows.Close()
 	var out []Upload
 	for rows.Next() {
-		u := Upload{}
-		var checksum sql.NullString
-		if err := rows.Scan(&u.ID, &u.Name, &u.Size, &u.MIME, &u.CreatedAt, &u.ExpiresAt,
-			&u.ExpiryDays, &u.UpdatedAt, &u.DownloadCount, &u.DownloadLimit, &u.Status, &checksum); err != nil {
+		u, err := scanUpload(rows.Scan)
+		if err != nil {
 			return nil, err
 		}
-		if checksum.Valid {
-			u.Checksum = checksum.String
-		}
-		out = append(out, u)
+		out = append(out, *u)
 	}
 	return out, rows.Err()
 }
