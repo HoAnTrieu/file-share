@@ -44,3 +44,14 @@ Từng MiB của nguồn lặp lại chỉ số khối 32 bit little-endian; d�
 | `oom` / `oom_kill` | 0 / 0 |
 
 SHA-256 Python của nguồn và tệp nhận: `613ac6b632f4ceae9046d8795e33a461a17b8d520031a6be577572d9d4ebe236`.
+
+### Dữ liệu khó nén
+
+`python -B tests/rc5_soak.py transfer-rc5-soak:local --mib 512 --noise` tạo 512 MiB bằng `random.Random(5).randbytes`, cùng ảnh thử ở trên. Cả hai lượt đều lưu 524.808 KiB dưới `/data/blobs` theo `du -sk` và khớp SHA-256 `10d823fc4d0cef993458e1812a2727058aa215e8011bd8576ee190b807442254`.
+
+| Lượt | Trước Create | Gửi còn lại | Nhận | `memory.peak` (byte) | `memory.events max` |
+|---|---:|---:|---:|---:|---:|
+| 1 | 18,60 s | 70,27 s | 18,25 s | 272.691.200 | 8.479 |
+| 2 | 22,21 s | 58,43 s | 21,47 s | 269.131.776 | 5.681 |
+
+Không có OOM hoặc OOM kill. Cgroup báo đỉnh cao hơn mức đặt 268.435.456 byte. Lượt 2 xác nhận `memory.max` đúng 256 MiB; **cuối lượt**, `memory.stat` ghi 253.296.640 byte `file`, 8.249.344 byte `anon`, 2.453.504 byte `kernel`. Không có phân rã tại thời điểm đỉnh. Các phép đo xác nhận hoạt động dưới cấu hình Docker này, chưa chứng minh mức sử dụng tức thời luôn dưới 256 MiB.

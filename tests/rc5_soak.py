@@ -1,6 +1,7 @@
 """Loopback-only Chromium → disposable Docker → Chromium disk round trip."""
 import argparse
 import hashlib
+import random
 from pathlib import Path
 import subprocess
 import sys
@@ -16,11 +17,12 @@ def docker(*args):
     return subprocess.check_output([*DOCKER, *args], text=True).strip()
 
 
-def source(path, mib):
+def source(path, mib, noisy):
     digest = hashlib.sha256()
+    rng = random.Random(5)
     with path.open("wb") as stream:
         for index in range(mib):
-            data = index.to_bytes(4, "little") * (MIB // 4)
+            data = rng.randbytes(MIB) if noisy else index.to_bytes(4, "little") * (MIB // 4)
             stream.write(data)
             digest.update(data)
     return digest.hexdigest()
@@ -81,9 +83,9 @@ def transfer(base, path, profile, interrupt):
         print("receive seconds", time.monotonic()-sent, flush=True)
 
 
-def run(image, mib, root, interrupt):
+def run(image, mib, root, interrupt, noisy):
     path = root / "rc5-soak.bin"
-    expected = source(path, mib)
+    expected = source(path, mib, noisy)
     profile = root / "profile"
     cid = docker("run", "--pull=never", "-d", "--read-only", "--user", "65532:65532",
                  "--security-opt=no-new-privileges", "--memory=256m", "--memory-swap=256m",
@@ -92,6 +94,7 @@ def run(image, mib, root, interrupt):
         address = docker("port", cid, "18080/tcp")
         assert address.startswith("127.0.0.1:")
         transfer("http://" + address, path, profile, interrupt)
+        print("blob KiB on disk", docker("exec", cid, "du", "-sk", "/data/blobs").split()[0])
         # A persistent Chromium profile stores the OPFS payload on disk.
         files = [f for f in profile.rglob("*") if f.is_file() and f.stat().st_size == mib*MIB]
         assert len(files) == 1, "expected a unique saved file of the source size"
@@ -101,6 +104,10 @@ def run(image, mib, root, interrupt):
     finally:
         try:
             print("peak cgroup bytes", docker("exec", cid, "cat", "/sys/fs/cgroup/memory.peak"))
+            print("limit bytes", docker("exec", cid, "cat", "/sys/fs/cgroup/memory.max"))
+            for line in docker("exec", cid, "cat", "/sys/fs/cgroup/memory.stat").splitlines():
+                if line.split()[0] in ("anon", "file", "kernel"):
+                    print("end", line)
             print(docker("exec", cid, "cat", "/sys/fs/cgroup/memory.events"))
         finally:
             docker("rm", "-fv", cid)
@@ -111,10 +118,11 @@ if __name__ == "__main__":
     parser.add_argument("image")
     parser.add_argument("--mib", type=int, default=9)
     parser.add_argument("--interrupt", action="store_true")
+    parser.add_argument("--noise", action="store_true", help="use reproducible incompressible input")
     args = parser.parse_args()
     if not 1 <= args.mib <= 10240:
         parser.error("choose 1..10240 MiB")
     if args.interrupt and args.mib > 16:
         parser.error("interruption fixture limited to 16 MiB")
     with tempfile.TemporaryDirectory() as temp:
-        run(args.image, args.mib, Path(temp), args.interrupt)
+        run(args.image, args.mib, Path(temp), args.interrupt, args.noise)
