@@ -31,6 +31,7 @@ const name = "Dữ-liệu-" + "A".repeat(200) + ".psp";
     await page.locator("#uploadBtn").click();
     await page.locator("#shareCard").waitFor();
     await check("progress", "#filePanel");
+    await check("compression", "#compressionLine");
     if (await page.locator("#filePct").textContent() !== "100%") errors.push("missing completion");
     const url = await page.locator("#shareUrl").textContent();
     const id = url.split("/").pop();

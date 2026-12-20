@@ -8,10 +8,12 @@ const hash = data => crypto.createHash("sha256").update(data).digest("hex");
 async function lostAck(browser) {
   const page = await browser.newPage();
   await page.goto(base);
-  const data = Buffer.alloc(5*1024*1024, 65);
+  const data = Buffer.concat([crypto.randomBytes(4*1024*1024), Buffer.alloc(1024*1024, 65)]);
+  const first = page.waitForResponse(r=>r.url().endsWith('/parts/1') && r.status()===204);
   let attempts = 0;
-  await page.route('**/parts/1', async route => {
+  await page.route('**/parts/2', async route => {
     if (++attempts > 1) return route.continue();
+    await first;
     const response = await route.fetch();
     assert.equal(response.status(),204);
     await route.abort('connectionreset');
@@ -21,6 +23,10 @@ async function lostAck(browser) {
   await page.click('#uploadBtn');
   const {uploadId} = await (await created).json();
   await page.locator('#shareCard').waitFor({timeout:12000});
+  const state = await (await fetch(`${base}/api/uploads/${uploadId}?peek=1`)).json();
+  assert.deepEqual(state.partEncodings,{'1':'raw','2':'gzip'});
+  assert.equal(state.compressionStats.originalBytes,data.length);
+  assert.match(await page.textContent('#compressionLine'),/RAW 1 · GZIP 1/);
   assert.equal(attempts,1,'already stored part retransmitted');
   assert.equal(await page.textContent('#filePct'),'100%');
   const result = await fetch(base+'/api/downloads/'+uploadId);

@@ -70,6 +70,7 @@ function selectFile(f) {
   $("fileBar").style.width = "0%";
   $("filePct").textContent = "0%";
   $("speedLine").textContent = "-";
+  $("compressionLine").textContent = "-";
   $("uploadBtn").disabled = false;
   $("shareCard").style.display = "none";
 }
@@ -189,6 +190,7 @@ async function startUpload() {
     await startUploadInner(controller.signal);
   } catch (e) {
     if (controller.signal.aborted) { toast("CANCELLED"); return; }
+    if (e instanceof CompressionError) { toast(e.message); return; }
     if (e && e.message === "queue ticket expired") {
       toast("QUEUE TICKET EXPIRED - TRY AGAIN");
       reset();
@@ -220,7 +222,7 @@ async function startUploadInner(signal) {
   $("cancelBtn").style.display = "inline-block";
   const f = selectedFile;
   if (window.AudioEngine) AudioEngine.sfx("start");
-  let uploadId = null, chunkSize = 4*1024*1024, totalParts = null, queue = null, compression = null;
+  let uploadId = null, chunkSize = 4*1024*1024, totalParts = null, queue = null;
 
   let raw = null;
   try { raw = localStorage.getItem("pendingUpload"); } catch (e) {}
@@ -233,7 +235,6 @@ async function startUploadInner(signal) {
           const s = sr.data;
           if (s.status === "uploading") {
             uploadId = p.uploadId; totalParts = s.totalParts; queue = s.queue || null;
-            compression = s.compression || null;
             chunkSize = s.chunkSize || chunkSize;
           }
         }
@@ -251,9 +252,8 @@ async function startUploadInner(signal) {
     }
     const info = res.data;
     uploadId = info.uploadId; chunkSize = info.chunkSize; totalParts = info.totalParts; queue = info.queue || null;
-    compression = info.compression || null;
   }
-  currentUpload = { uploadId, chunkSize, totalParts, file: f, compression };
+  currentUpload = { uploadId, chunkSize, totalParts, file: f };
   currentQueueTicket = queue && queue.ticketId ? queue.ticketId : null;
   if (queue && queue.state !== "active") {
     $("cancelBtn").style.display = "none";
@@ -267,13 +267,7 @@ async function startUploadInner(signal) {
   await uploadAll(signal);
 }
 
-// Compression negotiation (see OPTIMIZATION_AND_BUGS.md §A).
-// The server fixes one encoding per upload from the first part it receives and
-// parts upload concurrently, so the choice is made exactly once, before any
-// worker starts. Gzip is only used when the create/status response offers it,
-// the browser supports CompressionStream, and a 64 KiB probe actually shrinks.
-const GZIP_PROBE_BYTES = 64 * 1024;
-const GZIP_MIN_RATIO = 0.9;
+class CompressionError extends Error {}
 const PART_BODY_SLACK = 64 * 1024; // server caps compressed bodies at chunk + 64 KiB
 
 function gzipSupported() {
@@ -287,18 +281,6 @@ async function gzipBytes(input) {
   return new Uint8Array(await new Response(stream).arrayBuffer());
 }
 
-async function shouldUseGzip(file) {
-  if (!gzipSupported() || file.size === 0) return false;
-  const probeLen = Math.min(file.size, GZIP_PROBE_BYTES);
-  try {
-    const head = new Uint8Array(await file.slice(0, probeLen).arrayBuffer());
-    const gz = await gzipBytes(head);
-    return gz.length < probeLen * GZIP_MIN_RATIO;
-  } catch (e) {
-    return false;
-  }
-}
-
 async function gzipPart(rawBuf) {
   const gz = await gzipBytes(rawBuf);
   // Incompressible data can make gzip slightly larger than the source, but it
@@ -307,6 +289,22 @@ async function gzipPart(rawBuf) {
     throw new Error("gzip body exceeds server limit");
   }
   return gz;
+}
+
+async function encodePart(rawBuf, mode) {
+  if (mode === "off") return {body: rawBuf, encoding: "raw"};
+  if (!gzipSupported()) {
+    if (mode === "force") throw new CompressionError("GZIP COMPRESSION UNSUPPORTED");
+    return {body: rawBuf, encoding: "raw"};
+  }
+  try {
+    const gz = await gzipPart(rawBuf);
+    return mode === "force" || gz.byteLength < rawBuf.byteLength
+      ? {body: gz, encoding: "gzip"} : {body: rawBuf, encoding: "raw"};
+  } catch (err) {
+    if (mode === "force") throw new CompressionError("GZIP COMPRESSION FAILED", {cause:err});
+    return {body: rawBuf, encoding: "raw"};
+  }
 }
 
 // XHR exposes upload progress; a fixed fetch timeout would kill slow but
@@ -348,22 +346,10 @@ async function uploadAll(signal) {
   if (!statusRes.ok) throw new Error("cannot fetch upload status");
   const receivedSet = new Set(received);
   const total = u.totalParts;
+  const policy = status.compressionMode;
+  if (!["off", "auto", "force"].includes(policy)) throw new CompressionError("UNKNOWN COMPRESSION MODE");
+  let cs = status.compressionStats;
 
-  // Decide encoding once, before spawning workers. Mixed per-part encodings
-  // would be rejected because the server locks the upload to the first part.
-  let encoding = "raw";
-  if (received.length > 0) {
-    // Resume: match what the server already stored. Legacy status responses
-    // have no partEncoding field, so assume raw.
-    encoding = status.partEncoding === "gzip" ? "gzip" : "raw";
-    if (encoding === "gzip" && !gzipSupported()) {
-      toast("RESUME REQUIRES A GZIP-CAPABLE BROWSER");
-      throw new Error("gzip resume unsupported");
-    }
-  } else {
-    const offered = status.compression || u.compression;
-    if (offered === "gzip" && await shouldUseGzip(f)) encoding = "gzip";
-  }
 
   // build part list
   const parts = [];
@@ -397,6 +383,7 @@ async function uploadAll(signal) {
     const eta = speed > 0 && bytes < f.size ? ` · ETA ${Math.ceil((f.size-bytes)/speed)}s` : "";
     $("fileMeta").textContent = `${formatBytes(f.size)} · ${formatBytes(Math.round(speed))}/s${eta}`;
     $("speedLine").textContent = `${phase} · part ${doneCount}/${total}` + (retries ? ` · retries ${retries}` : "");
+    $("compressionLine").textContent = `${policy.toUpperCase()} · RAW ${cs.rawParts} · GZIP ${cs.gzipParts} · ${cs.originalBytes} B → ${cs.storedBytes} B · SAVED ${cs.originalBytes-cs.storedBytes} B`;
   }
   render();
   async function worker() {
@@ -407,12 +394,8 @@ async function uploadAll(signal) {
       if (signal.aborted) return;
       // No client-side SHA-256: crypto.subtle is unavailable on plain LAN HTTP
       // (non-secure context). The server hashes every part itself.
-      let body = rawBuf;
-      const headers = {"Content-Type":"application/octet-stream"};
-      if (encoding === "gzip") {
-        body = await gzipPart(rawBuf);
-        headers["X-Part-Encoding"] = "gzip";
-      }
+      const {body, encoding} = await encodePart(rawBuf, policy);
+      const headers = {"Content-Type":"application/octet-stream", "X-Part-Encoding":encoding};
       let ok = false;
       for (let attempt = 0; attempt < 5 && !ok && !signal.aborted; attempt++) {
         if (currentQueueTicket) headers["X-Upload-Ticket"] = currentQueueTicket;
@@ -444,7 +427,7 @@ async function uploadAll(signal) {
             {signal, cache:"no-store"}, 5000).catch(() => null);
           if (signal.aborted) return;
           ok = peek?.ok && peek.data.uploadId === u.uploadId &&
-            peek.data.partEncoding === encoding && peek.data.receivedParts?.includes(p.n);
+            peek.data.partEncodings?.[p.n] === encoding && peek.data.receivedParts?.includes(p.n);
         }
         if (!ok) render();
         if (!ok && attempt < 4) await new Promise(res=>setTimeout(res, 500*2**attempt));
@@ -453,6 +436,10 @@ async function uploadAll(signal) {
       if (!ok) throw new Error("PART " + p.n + " FAILED");
       confirmed += p.end - p.start;
       doneCount++;
+      // Each worker owns a distinct index. Count it once after all retries.
+      cs[encoding === "gzip" ? "gzipParts" : "rawParts"]++;
+      cs.originalBytes += p.end - p.start;
+      cs.storedBytes += body.byteLength;
       render();
     }
   }
@@ -468,6 +455,7 @@ async function uploadAll(signal) {
   const cres = await QueueUI.request(`/api/uploads/${u.uploadId}/complete`, {method:"POST",signal,headers:{"X-Upload-Ticket":currentQueueTicket || ""}},300000);
   if (cres.status !== 200) { toast(cres.data.error?.message||"COMPLETE FAILED"); return; }
   const cinfo = cres.data;
+  cs = cinfo.compressionStats;
   render(true);
   currentQueueTicket = null;
   hideQueuePanel();

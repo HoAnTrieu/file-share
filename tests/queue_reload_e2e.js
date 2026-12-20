@@ -55,32 +55,38 @@ const status = async () => (await (await fetch(base+'/api/queue/status')).json()
       console.log('Download reload released only waiter');
     } finally {await fetch(base+'/api/queue/'+reservation.ticketId,{method:'DELETE'});}
 
-    // Leave one real part on disk, then refresh during the second PUT.
+    // Leave one raw and one gzip part on disk before refreshing.
     const partial=await browser.newPage();
     await partial.goto(base);
-    await partial.route('**/parts/2',()=>{});
-    const file={name:'partial.bin',mimeType:'application/octet-stream',buffer:Buffer.alloc(5*1024*1024)};
+    await partial.route('**/parts/3',()=>{});
+    const file={name:'partial.bin',mimeType:'application/octet-stream',buffer:Buffer.concat([
+      require('node:crypto').randomBytes(4*1024*1024),Buffer.alloc(6*1024*1024)])};
     await partial.setInputFiles('#fileInput',file);
     await partial.click('#uploadBtn');
-    await partial.waitForFunction(()=>document.querySelector('#filePct').textContent==='80%',null,{timeout:6000});
+    await partial.waitForFunction(()=>document.querySelector('#filePct').textContent==='80%' && document.querySelector('#speedLine').textContent.includes('2/3'),null,{timeout:8000});
+    assert.match(await partial.textContent('#compressionLine'),/RAW 1 · GZIP 1/);
     await partial.reload();
     await partial.getByText('RESUME: RESELECT THE SAME FILE',{exact:true}).waitFor();
     await partial.waitForFunction(async()=> (await (await fetch('/api/queue/status')).json()).upload.active===0,null,{timeout:4000,polling:200});
     assert.equal((await status()).waiting,0);
     const puts=[];
-    await partial.unroute('**/parts/2');
+    await partial.unroute('**/parts/3');
     partial.on('request',r=>{if(r.method()==='PUT') puts.push(new URL(r.url()).pathname.split('/').pop())});
+    await partial.setInputFiles('#fileInput',file);
     await partial.evaluate(()=>{
       const p=JSON.parse(localStorage.getItem('pendingUpload'));
       const picker=document.querySelector('#fileInput');
       const dt=new DataTransfer();
-      dt.items.add(new File([new Uint8Array(p.size)],p.name,{type:p.type,lastModified:p.lastModified}));
+      dt.items.add(new File([picker.files[0]],p.name,{type:p.type,lastModified:p.lastModified}));
       picker.files=dt.files;
       picker.dispatchEvent(new Event('change'));
     });
     await partial.click('#uploadBtn');
     await partial.locator('#shareCard').waitFor({timeout:8000});
-    assert.deepEqual(puts,['2']);
+    assert.deepEqual(puts,['3']);
+    assert.match(await partial.textContent('#compressionLine'),/RAW 1 · GZIP 2/);
+    const resumedID=(await partial.textContent('#shareUrl')).split('/').pop();
+    assert.ok(Buffer.from(await (await fetch(`${base}/api/downloads/${resumedID}`)).arrayBuffer()).equals(file.buffer));
     console.log('Partial upload preserved without holding a slot');
   } finally {await release();await browser.close();}
 })().catch(e=>{console.error(e);process.exitCode=1});
