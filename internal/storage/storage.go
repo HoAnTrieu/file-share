@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -82,11 +83,14 @@ func Open(dataDir string, shortExpiry int) (*Store, error) {
 	if err := os.MkdirAll(dataDir, 0755); err != nil {
 		return nil, err
 	}
+	dbPath := filepath.Join(dataDir, "meta.sqlite")
+	if err := checkUploadSchema(dbPath); err != nil {
+		return nil, err
+	}
 	blobDir := filepath.Join(dataDir, "blobs")
 	if err := os.MkdirAll(blobDir, 0755); err != nil {
 		return nil, err
 	}
-	dbPath := filepath.Join(dataDir, "meta.sqlite")
 	db, err := sql.Open("sqlite", dbPath+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)")
 	if err != nil {
 		return nil, err
@@ -102,6 +106,31 @@ func Open(dataDir string, shortExpiry int) (*Store, error) {
 		now:      time.Now,
 		diskFree: diskFreeBytes,
 	}, nil
+}
+
+// Check existing metadata before enabling WAL or performing any schema writes.
+// Pre-rc.4 uploads have no saved policy and cannot safely inherit today's mode.
+func checkUploadSchema(path string) error {
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	db, err := sql.Open("sqlite", "file:"+(&url.URL{Path: filepath.ToSlash(path)}).EscapedPath()+"?mode=ro")
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	var incompatible bool
+	err = db.QueryRow(`SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='uploads')
+		AND NOT EXISTS(SELECT 1 FROM pragma_table_info('uploads') WHERE name='compression_mode')`).Scan(&incompatible)
+	if err != nil {
+		return fmt.Errorf("checking upload schema: %w", err)
+	}
+	if incompatible {
+		return errors.New("incompatible upload database: use a fresh data directory for rc.4; keep the old volume separate")
+	}
+	return nil
 }
 
 func migrate(db *sql.DB) error {

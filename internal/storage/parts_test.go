@@ -1,8 +1,11 @@
 package storage
 
 import (
+	"bytes"
 	"database/sql"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -75,9 +78,41 @@ func partColumn(db *sql.DB, table, column string) (typ string, dflt sql.NullStri
 	return "", dflt, false
 }
 
+func TestRejectPreRC4WithoutModifyingStorage(t *testing.T) {
+	dir := t.TempDir()
+	createLegacyDB(t, dir)
+	path := filepath.Join(dir, "meta.sqlite")
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := Open(dir, 0)
+	if st != nil {
+		st.Close()
+	}
+	if err == nil || !strings.Contains(err.Error(), "fresh data directory") {
+		t.Errorf("expected guidance to use fresh storage, got %v", err)
+	}
+	if after, err := os.ReadFile(path); err != nil || !bytes.Equal(before, after) {
+		t.Errorf("old database changed or unreadable: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "blobs")); !os.IsNotExist(err) {
+		t.Errorf("unexpected blob directory on incompatible volume: %v", err)
+	}
+}
+
 func TestMigrateLegacyPartsSchema(t *testing.T) {
 	dir := t.TempDir()
 	createLegacyDB(t, dir)
+	// Exercise the parts safeguard independently of the uploads policy guard.
+	db, err := sql.Open("sqlite", filepath.Join(dir, "meta.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`ALTER TABLE uploads ADD COLUMN compression_mode TEXT NOT NULL DEFAULT 'off'`); err != nil {
+		t.Fatal(err)
+	}
 
 	st, err := Open(dir, 0)
 	if err != nil {
