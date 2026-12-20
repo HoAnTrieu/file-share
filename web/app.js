@@ -737,7 +737,7 @@ function pickSession(candidates) {
   return candidates[0];
 }
 
-function makeContext(run, state, file, hashWorker) {
+function makeContext(run, state, file, hashWorker, resumed) {
   return {
     run,
     id: state.id,
@@ -746,6 +746,7 @@ function makeContext(run, state, file, hashWorker) {
     hashWorker,
     ticket: state.ticket,
     committed: new Map(),
+    resumed: !!resumed,
     doneSet: new Set(),
     pending: new Map(),
     persistChain: Promise.resolve(),
@@ -758,24 +759,41 @@ function makeContext(run, state, file, hashWorker) {
   };
 }
 
+async function deleteLocalRecovery(id) {
+  if (!window.RC5Resume || !RC5Resume.available()) return;
+  try { await RC5Resume.deleteSession(id); } catch (e) { /* best effort */ }
+}
+
+async function failRecoveryWrite(ctx) {
+  ctx.run.recoveryEnabled = false;
+  showRecoveryWarning(true);
+  toast("RECOVERY LOST - KEEP THIS TAB OPEN");
+  await deleteLocalRecovery(ctx.state.id);
+}
+
 function persistState(ctx) {
-  if (!ctx.run.recoveryEnabled || !window.RC5Resume || !RC5Resume.available()) {
-    return Promise.resolve();
-  }
-  let snapshot;
-  try {
-    snapshot = serializeState(ctx.state);
-  } catch (e) {
-    return Promise.resolve();
+  if (!ctx.run.recoveryEnabled) return Promise.resolve();
+  let snapshot = null;
+  let failed = false;
+  if (!window.RC5Resume || !RC5Resume.available()) {
+    failed = true;
+  } else {
+    try {
+      snapshot = serializeState(ctx.state);
+    } catch (e) {
+      failed = true;
+    }
   }
   ctx.persistChain = ctx.persistChain.then(async () => {
     if (!ctx.run.recoveryEnabled) return;
+    if (failed || snapshot === null) {
+      await failRecoveryWrite(ctx);
+      return;
+    }
     try {
       await RC5Resume.putSession(ctx.state.id, snapshot);
     } catch (e) {
-      ctx.run.recoveryEnabled = false;
-      showRecoveryWarning(true);
-      toast("RECOVERY LOST - KEEP THIS TAB OPEN");
+      await failRecoveryWrite(ctx);
     }
   });
   return ctx.persistChain;
@@ -1482,9 +1500,12 @@ async function abandonSession(ctx, err) {
   if (ctx.serverCompleted) return;
   ctx.abandoned = true;
   stopQueuePoll(err);
-  if (window.RC5Resume && RC5Resume.available()) {
-    try { await RC5Resume.deleteSession(ctx.state.id); } catch (e) { /* ignore */ }
-  }
+  await deleteLocalRecovery(ctx.state.id);
+  const explicitCancel = !!(err && err.kind === "cancelled");
+  // A resumed record may be stale (for example after a local storage failure).
+  // Never auto-DELETE remote data from an unverifiable stale record; leave it
+  // for TTL cleanup. An explicit user cancel still cancels remote data.
+  if (ctx.resumed && !explicitCancel) return;
   await cancelServerUpload(ctx.state.id, ctx.state.writeToken);
 }
 
@@ -1629,13 +1650,20 @@ async function uploadFlow(run, file) {
         const loaded = await RC5Resume.loadSession(match.id);
         state = runtimeStateFromLoaded(loaded);
       } catch (e) {
+        await deleteLocalRecovery(match.id);
         throw new UploadError("verify", MSG_VERIFY);
       }
       if (!isMatchingState(state, meta, originalSha256)) {
+        await deleteLocalRecovery(match.id);
         throw new UploadError("verify", MSG_VERIFY);
       }
-      if (isExpiredNow(state.expiresAt)) throw new UploadError("expired", MSG_EXPIRED);
-      const ctx = makeContext(run, state, file, hashWorker);
+      if (isExpiredNow(state.expiresAt)) {
+        await deleteLocalRecovery(match.id);
+        throw new UploadError("expired", MSG_EXPIRED);
+      }
+      syncExpiryChoice(state.expiryDays);
+      run.expiryDays = state.expiryDays;
+      const ctx = makeContext(run, state, file, hashWorker, true);
       run.ctx = ctx;
       await runLockedUpload(ctx, async () => { await performResume(ctx); });
     }, null);
@@ -1792,16 +1820,20 @@ fileInput.addEventListener("change", () => {
   if (fileInput.files && fileInput.files[0]) selectFile(fileInput.files[0]);
 });
 
+function syncExpiryChoice(days) {
+  if (![1, 3, 7].includes(days)) return;
+  expiryDays = days;
+  document.querySelectorAll(".seg[data-days]").forEach((b) => {
+    const on = parseInt(b.dataset.days, 10) === days;
+    b.classList.toggle("active", on);
+    b.setAttribute("aria-pressed", on ? "true" : "false");
+  });
+}
+
 // Expiry choice: 1, 3 or 7 days. The server validates the value again.
 document.querySelectorAll(".seg[data-days]").forEach((btn) => {
   btn.addEventListener("click", () => {
-    expiryDays = parseInt(btn.dataset.days, 10);
-    if (![1, 3, 7].includes(expiryDays)) expiryDays = 7;
-    document.querySelectorAll(".seg[data-days]").forEach((b) => {
-      const on = b === btn;
-      b.classList.toggle("active", on);
-      b.setAttribute("aria-pressed", on ? "true" : "false");
-    });
+    syncExpiryChoice(parseInt(btn.dataset.days, 10));
     if (window.AudioEngine) AudioEngine.sfx("click");
   });
 });

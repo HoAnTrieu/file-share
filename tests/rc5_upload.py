@@ -632,6 +632,7 @@ async def test_recover_after_put_tab_close(browser, base: str) -> None:
     await page.route("**/api/uploads/*/parts/4", block_parts)
     await page.goto(base + "/", wait_until="load")
     await select_file(page, filename, "application/octet-stream", data)
+    await page.click("#expiryRow [data-days='1']")
     await page.click("#uploadBtn")
     # Wait for Create response to learn the id, and for two committed parts.
     uid = None
@@ -685,6 +686,14 @@ async def test_recover_after_put_tab_close(browser, base: str) -> None:
     link = await wait_share(page2, timeout=60000)
     uid2, secret = parse_link(link)
     assert uid2 == uid, (uid2, uid)
+    expiry_ui = await page2.evaluate("""() => {
+        const one = document.querySelector(".seg[data-days='1']");
+        const seven = document.querySelector(".seg[data-days='7']");
+        return {oneActive: one.classList.contains("active"),
+                onePressed: one.getAttribute("aria-pressed"),
+                sevenActive: seven.classList.contains("active")};
+    }""")
+    assert expiry_ui == {"oneActive": True, "onePressed": "true", "sevenActive": False}, expiry_ui
     raw_text_early = json.dumps(raw)
     assert b64url(secret) not in raw_text_early and secret.hex() not in raw_text_early
     creates2 = [r for r in tracker2.requests
@@ -1268,6 +1277,233 @@ async def test_bounded_concurrency(browser, base: str) -> None:
     print("ok bounded PUT/processing concurrency <=3 and exactly two source reads")
 
 
+async def test_recovery_write_failure_and_stale_mismatch(browser, base: str) -> None:
+    # A. persistState serialization failure must warn and invalidate the stale
+    # local record just like a putSession failure, while the in-tab upload can
+    # still finish.
+    data = det(PART + 64, 131)
+    name = "serialize-fail.bin"
+    ctx = await browser.new_context(viewport={"width": 1280, "height": 900})
+    page = await ctx.new_page()
+    tracker = Tracker(page)
+    complete_hit = asyncio.Event()
+    release_complete = asyncio.Event()
+
+    async def hold_complete(route):
+        complete_hit.set()
+        await release_complete.wait()
+        try:
+            await route.continue_()
+        except Exception:
+            pass
+
+    await page.route("**/api/uploads/*/complete", hold_complete)
+    await page.goto(base + "/", wait_until="load")
+    hooked = await page.evaluate("""() => {
+        const orig = window.serializeState;
+        if (typeof orig !== "function") return false;
+        window.__serializeCalls = 0;
+        window.serializeState = function(state) {
+            window.__serializeCalls++;
+            if (window.__serializeCalls === 2) throw new Error("injected serialize failure");
+            return orig(state);
+        };
+        return true;
+    }""")
+    assert hooked, "serializeState hook not available"
+    await select_file(page, name, "application/octet-stream", data)
+    await page.click("#uploadBtn")
+    try:
+        await asyncio.wait_for(complete_hit.wait(), timeout=30000)
+        warning = (await page.locator("#capabilityWarning").text_content() or "").upper()
+        raw = await raw_idb(page)
+    finally:
+        release_complete.set()
+    assert "RECOVERY" in warning and ("RETRY IN THIS TAB" in warning or "KEEP THIS TAB" in warning), warning
+    assert raw["records"] == [], "stale local recovery record was not invalidated"
+    link = await wait_share(page, timeout=30000)
+    _, secret = parse_link(link)
+    decrypt_link(base, link, data)
+    assert_no_log_or_request_leaks(tracker, name, secret)
+    assert not tracker.errors, tracker.errors
+    assert (await raw_idb(page))["records"] == []
+    await ctx.close()
+    print("ok serialize failure warns, invalidates stale recovery, in-tab upload continues")
+
+    # B. A resumed local record missing a committed server part (for example
+    # after a storage failure) must be rejected safely: warn restart, do not
+    # Complete, and never auto-DELETE remote data based on the stale record.
+    data2 = det(PART + 123, 132)
+    name2 = "stale-missing-part.bin"
+    ctx2 = await browser.new_context(viewport={"width": 1280, "height": 900})
+    p1 = await ctx2.new_page()
+    t1 = Tracker(p1)
+    stall2 = asyncio.Event()
+
+    async def block_part2(route):
+        await stall2.wait()
+        try:
+            await route.continue_()
+        except Exception:
+            pass
+
+    await p1.route("**/api/uploads/*/parts/2", block_part2)
+    await p1.goto(base + "/", wait_until="load")
+    await select_file(p1, name2, "application/octet-stream", data2)
+    await p1.click("#uploadBtn")
+    uid2 = None
+    for _ in range(300):
+        for resp in t1.responses:
+            if resp.request.method == "POST" and urlsplit(resp.url).path == "/api/uploads":
+                try:
+                    uid2 = (await resp.json()).get("uploadId")
+                except Exception:
+                    pass
+        if uid2:
+            break
+        await asyncio.sleep(0.05)
+    assert uid2, "create response not seen"
+    for _ in range(300):
+        ok = sum(1 for r in t1.responses if r.request.method == "PUT" and r.status == 204)
+        if ok >= 1:
+            break
+        await asyncio.sleep(0.05)
+    assert ok >= 1, ok
+    stale_meta = await p1.evaluate("""async (id) => {
+        const sessions = await RC5Resume.listSessions();
+        const entry = sessions.find((s) => s.id === id);
+        if (!entry) throw new Error("missing session");
+        const token = entry.state.writeToken;
+        delete entry.state.parts["1"];
+        await RC5Resume.putSession(entry.id, entry.state);
+        return {id: entry.id, token};
+    }""", uid2)
+    assert stale_meta["id"] == uid2
+    await p1.close()
+    stall2.set()
+    await asyncio.sleep(0.25)
+
+    p2 = await ctx2.new_page()
+    t2 = Tracker(p2)
+    await p2.goto(base + "/", wait_until="load")
+    await select_file(p2, name2, "application/octet-stream", data2)
+    await p2.click("#uploadBtn")
+    await p2.wait_for_function(
+        "() => !document.querySelector('#uploadBtn').disabled", timeout=30000)
+    toast = (await p2.locator("#toast").text_content() or "").upper()
+    assert "CANNOT VERIFY" in toast and ("NEW UPLOAD" in toast or "START" in toast), toast
+    assert await p2.locator("#shareCard").is_hidden()
+    assert not [r for r in t2.requests if r["method"] == "POST" and r["url"].endswith("/complete")]
+    assert not [r for r in t2.requests if r["method"] == "DELETE"], "client auto-DELETEd remote from stale record"
+    assert not [r for r in t2.requests
+                if r["method"] == "POST" and urlsplit(r["url"]).path == "/api/uploads"]
+    assert (await raw_idb(p2))["records"] == [], "stale mismatched local record was not removed"
+    code, st, raw = api_json(base, "GET", f"/api/uploads/{uid2}",
+                             headers={"X-Write-Token": stale_meta["token"]})
+    assert code == 200 and st and st["status"] == "uploading", (code, raw)
+    assert any(p["partNo"] == 1 for p in st["parts"]), st
+    # Server-side cleanup in the test harness, not the client.
+    api(base, "DELETE", f"/api/uploads/{uid2}", headers={"X-Write-Token": stale_meta["token"]})
+    assert not t2.errors, t2.errors
+    await ctx2.close()
+    print("ok stale resumed state rejects mismatch, warns restart, preserves remote for TTL")
+
+    # C. Explicit cancel on a resumed upload must still delete remote data.
+    data3 = det(PART + 77, 133)
+    name3 = "resume-explicit-cancel.bin"
+    ctx3 = await browser.new_context(viewport={"width": 1280, "height": 900})
+    p3 = await ctx3.new_page()
+    t3 = Tracker(p3)
+    stall3 = asyncio.Event()
+
+    async def block3(route):
+        await stall3.wait()
+        try:
+            await route.continue_()
+        except Exception:
+            pass
+
+    await p3.route("**/api/uploads/*/parts/2", block3)
+    await p3.goto(base + "/", wait_until="load")
+    await select_file(p3, name3, "application/octet-stream", data3)
+    await p3.click("#uploadBtn")
+    uid3 = None
+    for _ in range(300):
+        for resp in t3.responses:
+            if resp.request.method == "POST" and urlsplit(resp.url).path == "/api/uploads":
+                try:
+                    uid3 = (await resp.json()).get("uploadId")
+                except Exception:
+                    pass
+        if uid3:
+            break
+        await asyncio.sleep(0.05)
+    assert uid3
+    for _ in range(300):
+        ok = sum(1 for r in t3.responses if r.request.method == "PUT" and r.status == 204)
+        if ok >= 1:
+            break
+        await asyncio.sleep(0.05)
+    assert ok >= 1
+    token3 = await p3.evaluate("""async (id) => {
+        const sessions = await RC5Resume.listSessions();
+        const entry = sessions.find((s) => s.id === id);
+        if (!entry) throw new Error("missing session");
+        return entry.state.writeToken;
+    }""", uid3)
+    await p3.close()
+    stall3.set()
+    await asyncio.sleep(0.25)
+
+    p4 = await ctx3.new_page()
+    t4 = Tracker(p4)
+    stall4 = asyncio.Event()
+
+    async def block4(route):
+        await stall4.wait()
+        try:
+            await route.continue_()
+        except Exception:
+            pass
+
+    await p4.route("**/api/uploads/*/parts/2", block4)
+    await p4.goto(base + "/", wait_until="load")
+    await select_file(p4, name3, "application/octet-stream", data3)
+    await p4.click("#uploadBtn")
+    for _ in range(300):
+        if any(r["method"] == "PUT" and "/parts/2" in r["url"] for r in t4.requests):
+            break
+        await asyncio.sleep(0.05)
+    assert any(r["method"] == "PUT" and "/parts/2" in r["url"] for r in t4.requests)
+    await p4.click("#cancelBtn")
+    await p4.wait_for_function(
+        "() => (document.querySelector('#toast').textContent || '').toUpperCase().includes('CANCELLED')",
+        timeout=10000)
+    stall4.set()
+    for _ in range(100):
+        if any(r["method"] == "DELETE" and urlsplit(r["url"]).path == f"/api/uploads/{uid3}"
+               for r in t4.requests):
+            break
+        await asyncio.sleep(0.05)
+    deletes = [r for r in t4.requests
+               if r["method"] == "DELETE" and urlsplit(r["url"]).path == f"/api/uploads/{uid3}"]
+    assert deletes, "explicit cancel on resumed upload did not DELETE remote"
+    h = {k.lower(): v for k, v in deletes[0]["headers"].items()}
+    assert h.get("x-write-token") == token3
+    assert not [r for r in t4.requests if r["method"] == "POST" and r["url"].endswith("/complete")]
+    assert (await raw_idb(p4))["records"] == []
+    for _ in range(100):
+        code, _, _ = api(base, "GET", f"/api/uploads/{uid3}",
+                         headers={"X-Write-Token": token3})
+        if code in (403, 404, 410):
+            break
+        await asyncio.sleep(0.05)
+    assert code in (403, 404, 410), code
+    assert not t4.errors, t4.errors
+    await ctx3.close()
+    print("ok explicit cancel on resumed upload still deletes remote and local state")
+
+
 async def main() -> None:
     check_files()
     try:
@@ -1276,7 +1512,7 @@ async def main() -> None:
         print(f"FAIL: missing Playwright dependency: {exc}")
         raise SystemExit(1)
 
-    with tempfile.TemporaryDirectory(prefix="rc5-upload-exe-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="rc5-upload-exe-", ignore_cleanup_errors=True) as tmp:
         try:
             exe = build_binary(Path(tmp))
         except Exception as exc:
@@ -1301,6 +1537,8 @@ async def main() -> None:
                     await test_bounded_concurrency(browser, base)
                 with server(exe) as base:
                     await test_expiry_cleanup(browser, base, exe)
+                with server(exe) as base:
+                    await test_recovery_write_failure_and_stale_mismatch(browser, base)
             finally:
                 await browser.close()
     print("RC5 UPLOAD TESTS OK")
