@@ -1,49 +1,19 @@
 package httpx
 
-import (
-	"fmt"
-	"net/http"
+import "strings"
 
-	"transfer/internal/status"
-	"transfer/internal/storage"
-)
-
-func compressionOffer(mode string) string {
-	if mode == "auto" || mode == "force" {
-		return "gzip"
-	}
-	return "none"
+// validCompressionMode reports whether mode is one of the fixed per-upload
+// compression policies. rc.5 never accepts per-part HTTP compression headers
+// from upload clients; the encrypted payload flags are handled in the browser.
+func validCompressionMode(mode string) bool {
+	return mode == "off" || mode == "auto" || mode == "force"
 }
 
-// Check both before reading a body and at publication. Different indices
-// may use different encodings, but an acknowledged index is immutable.
-func (s *Server) validPartEncoding(w http.ResponseWriter, u *storage.Upload, partNo int, encoding string) bool {
-	switch u.CompressionMode {
-	case "auto":
-		return true
-	case "force":
-		if encoding == "gzip" {
-			return true
-		}
-	case "off":
-		if encoding == storage.EncodingRaw {
-			return true
-		}
+func normalizeCompressionMode(mode string) string {
+	switch strings.TrimSpace(mode) {
+	case "auto", "force":
+		return strings.TrimSpace(mode)
+	default:
+		return "off"
 	}
-	jsonErr(w, "bad_request", fmt.Sprintf("encoding for part %d not allowed by upload policy", partNo), 400)
-	return false
-}
-
-func compressionStats(parts []storage.Part) status.CompressionStats {
-	var c status.CompressionStats
-	for _, p := range parts {
-		if p.Encoding == "gzip" {
-			c.GzipParts++
-		} else {
-			c.RawParts++
-		}
-		c.OriginalBytes += p.Size
-		c.StoredBytes += p.StoredSize
-	}
-	return c
 }
