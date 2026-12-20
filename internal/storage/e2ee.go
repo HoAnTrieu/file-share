@@ -9,7 +9,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -462,13 +461,7 @@ func (s *Store) CommitPartTemp(transferID, tempRel string, partNo int) error {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	// Go 1.24's os.Root has no Rename method. Parent and destination leaves
-	// were checked through the root immediately above; the paths are canonical
-	// relative paths under the trusted blob directory.
-	if err := s.checkTransferDir(transferID); err != nil {
-		return err
-	}
-	if err := os.Rename(s.blobAbsPath(tempRel), s.blobAbsPath(finalRel)); err != nil {
+	if err := s.blobs.Rename(tempRel, finalRel); err != nil {
 		return err
 	}
 	if d, err := s.blobs.Open(transferID); err == nil {
@@ -476,10 +469,6 @@ func (s *Store) CommitPartTemp(transferID, tempRel string, partNo int) error {
 		_ = d.Close()
 	}
 	return nil
-}
-
-func (s *Store) blobAbsPath(rel string) string {
-	return filepath.Join(s.dir, "blobs", rel)
 }
 
 // RemovePart removes a canonical part blob during rollback.
@@ -584,45 +573,8 @@ func (s *Store) removeTransferDir(id string) error {
 	if s.blobs == nil || !isTransferID(id) {
 		return nil
 	}
-	info, err := s.blobs.Lstat(id)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
+	if err := s.blobs.RemoveAll(id); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
-	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return s.blobs.Remove(id)
-	}
-	// Go 1.24's os.Root has no RemoveAll; walk through Root.FS and remove every
-	// entry via Root.Remove so symlinks or replaced paths cannot escape.
-	var files, dirs []string
-	err = fs.WalkDir(s.blobs.FS(), id, func(p string, d fs.DirEntry, werr error) error {
-		if werr != nil {
-			if errors.Is(werr, fs.ErrNotExist) {
-				return nil
-			}
-			return werr
-		}
-		if d.IsDir() {
-			dirs = append(dirs, filepath.FromSlash(p))
-		} else {
-			files = append(files, filepath.FromSlash(p))
-		}
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	for _, p := range files {
-		if rerr := s.blobs.Remove(p); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
-			return rerr
-		}
-	}
-	for i := len(dirs) - 1; i >= 0; i-- {
-		if rerr := s.blobs.Remove(dirs[i]); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
-			return rerr
-		}
 	}
 	return nil
 }

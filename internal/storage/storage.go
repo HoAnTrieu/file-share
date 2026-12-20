@@ -6,7 +6,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"io/fs"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -335,7 +334,9 @@ func (s *Store) CleanupWithLock(now time.Time, lock func(id string) func()) (Cle
 		unlock()
 	}
 
-	s.cleanupOrphans(now, &res)
+	if err := s.cleanupOrphans(now, &res, unlockFor); err != nil {
+		return res, err
+	}
 	return res, nil
 }
 
@@ -379,32 +380,136 @@ func isPartFile(name string) bool {
 	return strings.HasPrefix(name, "part-")
 }
 
-func (s *Store) cleanupOrphans(now time.Time, res *CleanupResult) {
-	blobRoot := filepath.Join(s.dir, "blobs")
-
+// loadOrphanSnapshot reads the metadata used by orphan cleanup. Any Query,
+// Scan, rows.Err, or Close error aborts orphan cleanup: a partial snapshot must
+// never make valid committed parts look unreferenced.
+func (s *Store) loadOrphanSnapshot() (map[string]bool, map[string]bool, error) {
 	knownTransfers := map[string]bool{}
-	if rows, err := s.db.Query(`SELECT id FROM transfers`); err == nil {
-		for rows.Next() {
-			var id string
-			rows.Scan(&id)
-			knownTransfers[id] = true
+	rows, err := s.db.Query(`SELECT id FROM transfers`)
+	if err != nil {
+		return nil, nil, err
+	}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, nil, err
 		}
+		knownTransfers[id] = true
+	}
+	if err := rows.Err(); err != nil {
 		rows.Close()
+		return nil, nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, nil, err
 	}
 
 	knownParts := map[string]bool{}
-	if rows, err := s.db.Query(`SELECT path FROM transfer_parts`); err == nil {
-		for rows.Next() {
-			var p string
-			rows.Scan(&p)
-			knownParts[normalizedPartPath(p)] = true
-		}
-		rows.Close()
-	}
-
-	entries, err := os.ReadDir(blobRoot)
+	rows, err = s.db.Query(`SELECT path FROM transfer_parts`)
 	if err != nil {
-		return
+		return nil, nil, err
+	}
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			rows.Close()
+			return nil, nil, err
+		}
+		knownParts[normalizedPartPath(p)] = true
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, nil, err
+	}
+	return knownTransfers, knownParts, nil
+}
+
+func (s *Store) rootDirEntries(name string) ([]os.DirEntry, error) {
+	if s.blobs == nil {
+		return nil, errors.New("blob root is closed")
+	}
+	info, err := s.blobs.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return nil, fmt.Errorf("%w: unsafe directory %s", ErrCorrupt, name)
+	}
+	f, err := s.blobs.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	finfo, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !finfo.IsDir() {
+		return nil, fmt.Errorf("%w: not a directory", ErrCorrupt)
+	}
+	return f.ReadDir(-1)
+}
+
+func (s *Store) rootTreeStats(name string) (int, int64, error) {
+	info, err := s.blobs.Lstat(name)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, 0, nil
+		}
+		return 0, 0, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return 1, info.Size(), nil
+	}
+	entries, err := s.rootDirEntries(name)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, 0, nil
+		}
+		return 0, 0, err
+	}
+	count, size := 0, int64(0)
+	for _, e := range entries {
+		c, b, werr := s.rootTreeStats(filepath.Join(name, e.Name()))
+		if werr != nil {
+			return 0, 0, werr
+		}
+		count += c
+		size += b
+	}
+	return count, size, nil
+}
+
+// partReferenced rechecks SQLite for a committed part immediately before
+// deleting an unreferenced-looking blob (after the per-transfer lock).
+func (s *Store) partReferenced(transferID, rel string) (bool, error) {
+	full := filepath.Join(s.dir, "blobs", rel)
+	var exists int
+	err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM transfer_parts WHERE transfer_id=? AND path=?)`,
+		transferID, full).Scan(&exists)
+	if err != nil {
+		return false, err
+	}
+	return exists == 1, nil
+}
+
+// cleanupOrphans uses the bounded blob root for every directory listing,
+// stat, and removal so a swapped path/symlink cannot redirect the janitor.
+func (s *Store) cleanupOrphans(now time.Time, res *CleanupResult, lockFor func(string) func()) error {
+	knownTransfers, knownParts, err := s.loadOrphanSnapshot()
+	if err != nil {
+		return err
+	}
+	entries, err := s.rootDirEntries(".")
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
 	}
 	for _, e := range entries {
 		name := e.Name()
@@ -418,49 +523,93 @@ func (s *Store) cleanupOrphans(now time.Time, res *CleanupResult) {
 		if !isTransferID(name) {
 			continue // directory name is not one of our transfer IDs
 		}
-		full := filepath.Join(blobRoot, name)
 		if !knownTransfers[name] {
 			// The transfer may have been created after the initial query.
-			if _, err := s.GetTransfer(name); !errors.Is(err, ErrNotFound) {
+			unlock := lockFor(name)
+			_, gerr := s.GetTransfer(name)
+			if gerr != nil && !errors.Is(gerr, ErrNotFound) {
+				unlock()
+				return gerr
+			}
+			if gerr == nil {
+				unlock()
 				continue
 			}
-			filepath.WalkDir(full, func(path string, d fs.DirEntry, err error) error {
-				if err == nil && !d.IsDir() {
-					if info, ierr := d.Info(); ierr == nil {
-						res.Orphans++
-						res.BytesFreed += info.Size()
-					}
+			count, bytes, serr := s.rootTreeStats(name)
+			if serr != nil {
+				unlock()
+				if errors.Is(serr, os.ErrNotExist) {
+					continue
 				}
-				return nil
-			})
-			os.RemoveAll(full)
+				return serr
+			}
+			if rerr := s.blobs.RemoveAll(name); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+				unlock()
+				return rerr
+			}
+			res.Orphans += count
+			res.BytesFreed += bytes
+			unlock()
 			continue
 		}
-		files, err := os.ReadDir(full)
+		files, err := s.rootDirEntries(name)
 		if err != nil {
-			continue
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			continue // unsafe/replaced directory: never follow it
 		}
 		for _, f := range files {
 			if !isPartFile(f.Name()) {
 				continue // only files the app creates in a transfer dir
 			}
-			fp := filepath.Join(full, f.Name())
-			info, ierr := f.Info()
+			rel := filepath.Join(name, f.Name())
+			fp := filepath.Join(s.dir, "blobs", rel)
+			// Consult the validated snapshot first; recheck stale candidates
+			// under the per-transfer lock and against fresh DB metadata.
+			if !strings.HasSuffix(f.Name(), ".tmp") && knownParts[normalizedPartPath(fp)] {
+				continue
+			}
+			unlock := lockFor(name)
+			info, ierr := s.blobs.Lstat(rel)
 			if ierr != nil {
+				unlock()
+				if errors.Is(ierr, os.ErrNotExist) {
+					continue
+				}
+				continue
+			}
+			if info.IsDir() {
+				unlock()
 				continue
 			}
 			// A freshly renamed part may not yet be in the metadata snapshot.
-			// Apply the same grace period as for in-flight temporary files.
+			// Recheck the grace period after taking the lock as well.
 			if now.Sub(info.ModTime()) <= time.Hour {
+				unlock()
 				continue
 			}
-			if strings.HasSuffix(f.Name(), ".tmp") || !knownParts[normalizedPartPath(fp)] {
-				res.Orphans++
-				res.BytesFreed += info.Size()
-				os.Remove(fp)
+			if !strings.HasSuffix(f.Name(), ".tmp") {
+				referenced, rerr := s.partReferenced(name, rel)
+				if rerr != nil {
+					unlock()
+					return rerr
+				}
+				if referenced {
+					unlock()
+					continue
+				}
 			}
+			if rerr := s.blobs.Remove(rel); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+				unlock()
+				return rerr
+			}
+			res.Orphans++
+			res.BytesFreed += info.Size()
+			unlock()
 		}
 	}
+	return nil
 }
 
 func normalizedPartPath(p string) string {
