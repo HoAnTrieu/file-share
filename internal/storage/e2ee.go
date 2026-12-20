@@ -630,19 +630,112 @@ func (s *Store) removeTransferDir(id string) error {
 	return nil
 }
 
+const (
+	DefaultTransferListLimit = 100
+	MaxTransferListLimit     = 200
+)
+
+// transferMetaColumns excludes the encrypted manifest BLOB and token hash so
+// metadata listings never load or retain transfer secrets/large payloads.
+const transferMetaColumns = `id,compression_mode,count,expiry_days,created_at,updated_at,expires_at,status,manifest_size,size,etag,download_count,download_limit`
+
+// TransferSummary is the metadata-only projection used by bounded admin
+// listings. It deliberately omits Manifest and TokenHash.
+type TransferSummary struct {
+	ID              string
+	CompressionMode string
+	Count           int
+	ExpiryDays      int
+	CreatedAt       int64
+	UpdatedAt       int64
+	ExpiresAt       int64
+	Status          string
+	ManifestSize    int64
+	Size            int64
+	ETag            string
+	DownloadCount   int64
+	DownloadLimit   int64
+}
+
+func scanTransferMetadata(scan func(...any) error) (*Transfer, error) {
+	t := &Transfer{}
+	var manifestSize, size sql.NullInt64
+	var etag sql.NullString
+	if err := scan(&t.ID, &t.CompressionMode, &t.Count, &t.ExpiryDays,
+		&t.CreatedAt, &t.UpdatedAt, &t.ExpiresAt, &t.Status,
+		&manifestSize, &size, &etag, &t.DownloadCount, &t.DownloadLimit); err != nil {
+		return nil, err
+	}
+	if manifestSize.Valid {
+		t.ManifestSize = manifestSize.Int64
+	}
+	if size.Valid {
+		t.Size = size.Int64
+	}
+	if etag.Valid {
+		t.ETag = etag.String
+	}
+	return t, nil
+}
+
+// ListTransfers returns metadata-only transfer rows (Manifest and TokenHash are
+// intentionally zero). Callers needing the manifest must use GetTransfer.
 func (s *Store) ListTransfers() ([]Transfer, error) {
-	rows, err := s.db.Query(`SELECT ` + transferColumns + ` FROM transfers ORDER BY created_at DESC`)
+	rows, err := s.db.Query(`SELECT ` + transferMetaColumns + ` FROM transfers ORDER BY created_at DESC, id DESC`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []Transfer
 	for rows.Next() {
-		t, err := scanTransfer(rows.Scan)
+		t, err := scanTransferMetadata(rows.Scan)
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, *t)
+	}
+	return out, rows.Err()
+}
+
+// ListTransferSummaries returns a metadata-only window ordered newest first.
+// limit defaults to DefaultTransferListLimit and is capped at
+// MaxTransferListLimit; negative offsets are treated as zero.
+func (s *Store) ListTransferSummaries(limit, offset int) ([]TransferSummary, error) {
+	if limit <= 0 {
+		limit = DefaultTransferListLimit
+	}
+	if limit > MaxTransferListLimit {
+		limit = MaxTransferListLimit
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	rows, err := s.db.Query(`SELECT `+transferMetaColumns+` FROM transfers
+		ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`, limit, offset)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []TransferSummary
+	for rows.Next() {
+		var t TransferSummary
+		var manifestSize, size sql.NullInt64
+		var etag sql.NullString
+		if err := rows.Scan(&t.ID, &t.CompressionMode, &t.Count, &t.ExpiryDays,
+			&t.CreatedAt, &t.UpdatedAt, &t.ExpiresAt, &t.Status,
+			&manifestSize, &size, &etag, &t.DownloadCount, &t.DownloadLimit); err != nil {
+			return nil, err
+		}
+		if manifestSize.Valid {
+			t.ManifestSize = manifestSize.Int64
+		}
+		if size.Valid {
+			t.Size = size.Int64
+		}
+		if etag.Valid {
+			t.ETag = etag.String
+		}
+		out = append(out, t)
 	}
 	return out, rows.Err()
 }

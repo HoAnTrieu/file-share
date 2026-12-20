@@ -296,7 +296,8 @@ func (s *Server) handleAdminUploads(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", 405)
 		return
 	}
-	list, err := s.st.ListTransfers()
+	limit, offset := adminListWindow(r)
+	list, err := s.st.ListTransferSummaries(limit, offset)
 	if err != nil {
 		jsonErr(w, "server_error", err.Error(), 500)
 		return
@@ -318,6 +319,29 @@ func (s *Server) handleAdminUploads(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	writeJSON(w, 200, out)
+}
+
+// adminListWindow parses bounded pagination: limit defaults to 100, is capped
+// at 200, and non-positive/invalid values fall back to the default; negative or
+// invalid offsets become zero. The response remains a JSON array of summaries
+// ordered newest first (created_at DESC, id DESC).
+func adminListWindow(r *http.Request) (limit, offset int) {
+	limit = storage.DefaultTransferListLimit
+	q := r.URL.Query()
+	if v := q.Get("limit"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			limit = n
+			if limit > storage.MaxTransferListLimit {
+				limit = storage.MaxTransferListLimit
+			}
+		}
+	}
+	if v := q.Get("offset"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			offset = n
+		}
+	}
+	return limit, offset
 }
 
 func (s *Server) adminAuthorized(r *http.Request) bool {

@@ -100,6 +100,52 @@ func TestAdminAccess(t *testing.T) {
 		}
 	})
 
+	t.Run("admin list is bounded and paginated", func(t *testing.T) {
+		srv, _ := newTestServer(t)
+		srv.cfg.AdminToken = "secret-admin-token"
+		for i := 0; i < 205; i++ {
+			u, _, err := srv.st.CreateTransfer(1, 7, "off")
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = u
+		}
+		get := func(query string) []map[string]any {
+			t.Helper()
+			req := httptest.NewRequest("GET", "/api/admin/uploads"+query, nil)
+			req.Header.Set("Authorization", "Bearer secret-admin-token")
+			w := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(w, req)
+			if w.Code != 200 {
+				t.Fatalf("admin list %s => %d %s", query, w.Code, w.Body)
+			}
+			var list []map[string]any
+			if err := json.Unmarshal(w.Body.Bytes(), &list); err != nil {
+				t.Fatalf("admin list %s json: %v", query, err)
+			}
+			return list
+		}
+		if list := get(""); len(list) != 100 {
+			t.Fatalf("default admin list len=%d, want 100", len(list))
+		}
+		if list := get("?limit=5&offset=2"); len(list) != 5 {
+			t.Fatalf("paged admin list len=%d, want 5", len(list))
+		}
+		if list := get("?limit=1000"); len(list) != 200 {
+			t.Fatalf("clamped admin list len=%d, want 200", len(list))
+		}
+		if list := get("?limit=0&offset=-5"); len(list) != 100 {
+			t.Fatalf("invalid admin query len=%d, want default 100", len(list))
+		}
+		for _, entry := range get("?limit=1") {
+			for _, forbidden := range []string{"tokenHash", "manifest", "writeToken"} {
+				if _, ok := entry[forbidden]; ok {
+					t.Fatalf("admin list exposed %q: %v", forbidden, entry)
+				}
+			}
+		}
+	})
+
 	t.Run("admin list omits secrets", func(t *testing.T) {
 		srv, _ := newTestServer(t)
 		srv.cfg.AdminToken = "secret-admin-token"
