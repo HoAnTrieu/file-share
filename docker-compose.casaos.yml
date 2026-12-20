@@ -12,6 +12,7 @@ services:
     cap_drop:
       - ALL
     mem_limit: 256m
+    memswap_limit: 256m
     pids_limit: 256
     ports:
       - "18080:18080" # requires HTTPS reverse proxy/tunnel; bind 127.0.0.1:18080:18080 for a host proxy

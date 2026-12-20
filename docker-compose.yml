@@ -11,6 +11,7 @@ services:
     cap_drop:
       - ALL
     mem_limit: 256m
+    memswap_limit: 256m
     pids_limit: 256
     ports:
       - "${PORT:-8080}:18080"

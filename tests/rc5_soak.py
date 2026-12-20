@@ -94,7 +94,8 @@ def run(image, mib, root, interrupt, noisy):
     expected = source(path, mib, noisy)
     profile = root / "profile"
     cid = docker("run", "--pull=never", "-d", "--read-only", "--user", "65532:65532",
-                 "--security-opt=no-new-privileges", "--memory=256m", "--memory-swap=256m",
+                 "--security-opt=no-new-privileges:true", "--cap-drop=ALL", "--pids-limit=256",
+                 "--memory=256m", "--memory-swap=256m",
                  "-v", "/data", "-p", "127.0.0.1::18080", "-e", "COMPRESS=auto", image)
     try:
         address = docker("port", cid, "18080/tcp")

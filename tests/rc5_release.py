@@ -119,6 +119,7 @@ def check_static(c: Checks) -> None:
         'user: "65532:65532"',
         "- no-new-privileges:true",
         "mem_limit: 256m",
+        "memswap_limit: 256m",
         "pids_limit: 256",
         "cap_drop:",
         "- ALL",
@@ -999,6 +1000,7 @@ def check_compose_config(d: DockerBackend, c: Checks) -> None:
             str(svc.get("mem_limit")) == str(256 * 1024 * 1024),
             f"{name} compose mem_limit = {svc.get('mem_limit')!r}",
         )
+        assert str(svc.get("memswap_limit")) == str(256 * 1024**2), name
         c.check(svc.get("pids_limit") == 256, f"{name} compose pids_limit = {svc.get('pids_limit')!r}")
         sec = svc.get("security_opt") or []
         c.check(
@@ -1112,6 +1114,8 @@ def check_docker_runtime(d: DockerBackend, c: Checks, tmp: Path) -> None:
             "ALL",
             "--memory",
             "256m",
+            "--memory-swap",
+            "256m",
             "--pids-limit",
             "256",
             "--health-interval",
@@ -1158,6 +1162,7 @@ def check_docker_runtime(d: DockerBackend, c: Checks, tmp: Path) -> None:
         assert info["Config"]["Image"] == tag
         assert hc.get("ReadonlyRootfs") is True
         assert hc.get("Memory") == 256 * 1024**2, hc.get("Memory")
+        assert hc.get("MemorySwap") == hc.get("Memory"), hc.get("MemorySwap")
         assert hc.get("PidsLimit") == 256, hc.get("PidsLimit")
         sec_opts = hc.get("SecurityOpt") or []
         assert any("no-new-privileges" in x for x in sec_opts), sec_opts
@@ -1294,6 +1299,8 @@ def check_docker_runtime(d: DockerBackend, c: Checks, tmp: Path) -> None:
                 "--cap-drop",
                 "ALL",
                 "--memory",
+                "256m",
+                "--memory-swap",
                 "256m",
                 "--pids-limit",
                 "256",

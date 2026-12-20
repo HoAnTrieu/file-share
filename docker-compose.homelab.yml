@@ -14,6 +14,7 @@ services:
     cap_drop:
       - ALL
     mem_limit: 256m
+    memswap_limit: 256m
     pids_limit: 256
     ports:
       - "${PORT:-18080}:18080" # use HTTPS reverse proxy/tunnel; restrict to 127.0.0.1 when proxying on host

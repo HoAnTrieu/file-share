@@ -35,7 +35,8 @@ A Matrix-pixel file transfer server with mandatory browser end-to-end encryption
 - **Matrix pixel theme** — near-black UI, accent presets, custom color, music.
 - **Automatic cleanup** — startup and every 30 minutes; expired, stale and orphan files.
 - **Low RAM** — streams to disk; never buffers a whole transfer. Container runtime
-  is limited to 256 MiB, non-root UID/GID 65532, read-only rootfs, no-new-privileges.
+  uses a 256 MiB memory limit with no extra swap allowance, non-root UID/GID
+  65532, read-only rootfs and no-new-privileges.
 - **Docker or Windows** — pinned non-root BusyBox image with a read-only CLI
   dashboard, plus a Windows desktop GUI. The Windows build serves the same rc.5
   web application and requires fresh rc.5 data.
@@ -195,7 +196,7 @@ of that response is not a decrypted result.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `PORT` | `8080` | Docker Compose host port; maps to container port `18080`. |
+| `PORT` | `8080` (local), `18080` (homelab) | Host port mapped to container port `18080`. CasaOS sets `18080` directly. |
 | `PUBLIC_URL` | empty | HTTPS base URL used for trusted share links (e.g. `https://files.example.com`). |
 | `MAX_UPLOADS` | `1` | Upload lane capacity, 1–4. |
 | `MAX_DOWNLOADS` | `1` | Download lane capacity, 1–4. |
