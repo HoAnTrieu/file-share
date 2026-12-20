@@ -56,3 +56,16 @@ SHA-256 Python của nguồn và tệp nhận: `613ac6b632f4ceae9046d8795e33a461
 | 2 | 22,21 s | 58,43 s | 21,47 s | 269.131.776 | 5.681 |
 
 Không có OOM hoặc OOM kill. Cgroup báo đỉnh cao hơn mức đặt 268.435.456 byte. Lượt 2 xác nhận `memory.max` đúng 256 MiB; **cuối lượt**, `memory.stat` ghi 253.296.640 byte `file`, 8.249.344 byte `anon`, 2.453.504 byte `kernel`. Không có phân rã tại thời điểm đỉnh. Các phép đo xác nhận hoạt động dưới cấu hình Docker này, chưa chứng minh mức sử dụng tức thời luôn dưới 256 MiB.
+
+## Kiểm tra lại bằng Go 1.25
+
+Từ `fa946ff`, script truyền thử và Compose đều giới hạn 256 PID, bỏ toàn bộ Linux capabilities, bật `no-new-privileges`, đặt trần RAM và tổng RAM + swap bằng nhau (256 MiB). `tests/rc5_release.py --docker` kiểm tra cấu hình Compose và `docker inspect`, phiên bản, API quản trị, restart và từ chối kho cũ.
+
+Lượt 10 GiB đầu tiên trên Go 1.25 (trước thay đổi khôi phục `a9f7671`), SHA-256 `/transfer` là `e41c01a1e09e79e371c46609efa5da586d522831800c222571087699de8ad040`: 283,15 s trước Create, 248,88 s gửi còn lại và 346,36 s nhận. Hash tệp khớp mốc Go 1.24, `du -sk` cho `blobs` là 20.560 KiB; `memory.peak=51699712` byte, `max=0`, `oom=0`, `oom_kill=0`.
+
+Ảnh từ `a9f7671`, SHA-256 `/transfer` là `f089731166d75cdbaae95e6fb30a6f796ce30d6c72a75bfe7f6374db84ef2205`:
+
+- `--mib 10240`: SHA-256 tệp nhận khớp nguồn `613ac6b632f4ceae9046d8795e33a461a17b8d520031a6be577572d9d4ebe236`. Trước Create 247,82 s, gửi còn lại 248,71 s, nhận 340,74 s (tổng 837,27 s). Kho `blobs` chiếm 20.560 KiB trên đĩa. Đỉnh cgroup 50.987.008 byte (48,63 MiB), `memory.max=268435456`, `max=0`, `oom=0`, `oom_kill=0`.
+- `--interrupt --mib 9`: tiếp tục tại `bytes=8272-`, HTTP 206, SHA-256 đúng.
+- `--noise --mib 512`: cùng SHA-256 với hai lượt trước, 16,86 s trước Create, 69,19 s gửi còn lại, 21,76 s nhận. Đỉnh 269.139.968 byte, cao hơn trần cấu hình 704.512 byte. `memory.events`: `max=6009`, `oom=0`, `oom_kill=0`. Cuối lượt: `file=253280256`, `anon=8273920`, `kernel=2453504` byte.
+- Kiểm tra bổ sung trên Chromium: QR cho URL loopback 94 ký tự được OpenCV giải mã đúng sau khi bỏ ép ảnh xuống 120 px và thêm khoảng trắng. Script soak kiểm tra kích thước phần ảnh hiển thị trên desktop.
