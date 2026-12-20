@@ -30,6 +30,6 @@ Giữ UID/GID 65532:65532, rootfs read-only, no-new-privileges, volume `/data`, 
 
 - [ ] Thêm script `tests/casaos_terminal.sh IMAGE` chạy container riêng với volume tạm, `--read-only --security-opt=no-new-privileges --memory 256m`; dọn bằng trap. Kiểm tra `docker exec "$cid" /bin/sh -c 'test "$(id -u):$(id -g)" = 65532:65532 && touch /data/check && ! touch /check'`, `ls`, `du`, `df`, `cat` và PID 1.
 - [ ] Chạy `sh tests/casaos_terminal.sh hoantrieu/file-transfer-exe:2.0.0-rc.3.2`, xác nhận thiếu `/bin/sh`.
-- [ ] Thay runtime bằng BusyBox stable ghim digest, tạo hai script thực thi LF trong `/usr/local/bin` bằng Dockerfile. Cập nhật hướng dẫn về shell, quyền đọc ghi dữ liệu và tương thích với rc.3.2.
+- [ ] Thay runtime bằng BusyBox stable ghim digest, tạo hai script thực thi LF trong `/usr/local/bin` bằng Dockerfile. Cập nhật hướng dẫn về shell, quyền đọc ghi dữ liệu và volume thử riêng cho rc.4.0.
 - [ ] `docker build -t transfer:casaos-test . && sh tests/casaos_terminal.sh transfer:casaos-test`: xác nhận `status` chứa `TRANSFER.EXE`, `docker exec -it` với `TERM=xterm` chạy `dashboard` rồi Ctrl+C, `/transfer -healthcheck` thành công trước và sau restart, `/data/check` còn nguyên. Ghi kết quả vào progress.md, phân biệt Docker exec và GUI CasaOS thật.
 - [ ] Commit theo đường dẫn, không gộp thay đổi benchmark và Compose có sẵn.
