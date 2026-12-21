@@ -28,6 +28,7 @@ tests/*.webp
 .idea/
 .vscode/
 .opencode/
+.slim/deepwork/
 *.suo
 *.user
 .DS_Store

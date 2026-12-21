@@ -1,25 +1,19 @@
 package httpx
 
 import (
-	"bufio"
 	"bytes"
-	"compress/gzip"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
-	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"hash"
 	"hash/fnv"
-	"io"
 	"io/fs"
 	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,6 +25,8 @@ import (
 	"transfer/internal/storage"
 )
 
+const defaultChunkSize = 4 * 1024 * 1024
+
 type Server struct {
 	cfg       config.Config
 	st        *storage.Store
@@ -38,7 +34,8 @@ type Server struct {
 	tracker   *status.Tracker
 	rl        *rateLimiter
 	q         *queue.Manager
-	partLocks [256]sync.Mutex // bounded striped locks for writes and completion
+	partLocks [256]sync.Mutex // bounded striped locks for per-transfer commits
+	resumes   resumeCache
 }
 
 func (s *Server) partLock(id string) *sync.Mutex {
@@ -48,6 +45,8 @@ func (s *Server) partLock(id string) *sync.Mutex {
 }
 
 func New(cfg config.Config, st *storage.Store, web fs.FS, tracker *status.Tracker) *Server {
+	cfg.CompressionMode = config.CompressionMode(cfg.CompressionMode, true)
+	tracker.SetCompressionMode(cfg.CompressionMode)
 	var logf func(string)
 	if tracker != nil {
 		logf = tracker.Log
@@ -60,6 +59,21 @@ func New(cfg config.Config, st *storage.Store, web fs.FS, tracker *status.Tracke
 		rl:      &rateLimiter{hits: map[string][]time.Time{}},
 		q:       queue.New(cfg.MaxUploads, cfg.MaxDownloads, logf),
 	}
+}
+
+func (s *Server) chunkSize() int {
+	if s.cfg.ChunkSize > 0 {
+		return s.cfg.ChunkSize
+	}
+	return defaultChunkSize
+}
+
+func (s *Server) maxRecordSize() int64 {
+	return int64(s.chunkSize()) + int64(storage.GzipOverhead) + int64(storage.EncryptionOverhead)
+}
+
+func (s *Server) logicalTotal(count int) int64 {
+	return int64(count) * int64(s.chunkSize())
 }
 
 func (s *Server) buildVersion() string {
@@ -79,6 +93,7 @@ func (s *Server) syncQueue() {
 	}
 	c := s.q.Counts()
 	s.tracker.SetQueue(c.UploadActive, c.UploadWaiting, c.DownloadActive, c.DownloadWaiting)
+	s.tracker.Record(status.Metrics{QueueNS: s.q.WaitTime().Nanoseconds()})
 }
 
 // TickQueue expires stale leases/tickets and refreshes the dashboard counts.
@@ -96,10 +111,16 @@ func (s *Server) ResetQueue() {
 // RunCleanup is the single cleanup entry point used by the startup janitor,
 // the interval janitor, and the Windows CLEAN button.
 func (s *Server) RunCleanup() (storage.CleanupResult, error) {
-	res, err := s.st.Cleanup(time.Now())
+	start := time.Now()
+	defer func() { s.tracker.Record(status.Metrics{CleanupNS: time.Since(start).Nanoseconds(), Cleanups: 1}) }()
+	res, err := s.st.CleanupWithLock(time.Now(), func(id string) func() {
+		mu := s.partLock(id)
+		mu.Lock()
+		return mu.Unlock
+	})
 	if err != nil {
 		if s.tracker != nil {
-			s.tracker.Log("cleanup error: " + err.Error())
+			s.tracker.Log("cleanup failed")
 		}
 		return res, err
 	}
@@ -108,7 +129,7 @@ func (s *Server) RunCleanup() (storage.CleanupResult, error) {
 			res.Total(), float64(res.BytesFreed)/(1024*1024)))
 	}
 	s.q.Reconcile(func(id string) bool {
-		_, err := s.st.GetUpload(id)
+		_, err := s.st.GetTransfer(id)
 		return err == nil
 	})
 	s.syncQueue()
@@ -132,46 +153,55 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]string{"status": "ok", "version": s.buildVersion()})
 	})
-	return withCORS(mux)
+	return withSecurity(mux, s.cfg.BaseURL)
 }
 
-func withCORS(h http.Handler) http.Handler {
+const htmlCSP = "default-src 'self'; script-src 'self'; worker-src 'self'; connect-src 'self'; " +
+	"img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self'; media-src 'self'; " +
+	"object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+
+// withSecurity removes CORS wildcard access, rejects cross-origin API calls,
+// prevents caching of API secrets, and sets conservative browser headers.
+func withSecurity(h http.Handler, baseURL string) http.Handler {
+	publicHost := ""
+	if u, err := url.Parse(baseURL); err == nil && u.Scheme == "https" && u.User == nil &&
+		(u.Path == "" || u.Path == "/") && u.RawQuery == "" && u.Fragment == "" {
+		publicHost = u.Host
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Only public, non-destructive API calls need cross-origin access.
-		if r.Method != http.MethodDelete && r.URL.Path != "/api/admin/uploads" {
-			w.Header().Set("Access-Control-Allow-Origin", "*")
-		}
-		// Cross-origin pages must not be allowed to cancel queues or destroy
-		// uploads. Same-origin DELETE requests remain available.
-		if r.Method == http.MethodDelete && !sameOrigin(r) {
-			jsonErr(w, "forbidden", "cross-origin delete not allowed", http.StatusForbidden)
-			return
-		}
-		w.Header().Set("Access-Control-Allow-Methods", "GET,POST,PUT,OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type,X-Checksum,X-Part-Encoding,X-Transfer-Accept-Compressed")
-		if r.Method == http.MethodOptions {
-			if strings.EqualFold(r.Header.Get("Access-Control-Request-Method"), http.MethodDelete) {
-				w.Header().Del("Access-Control-Allow-Origin")
-				w.WriteHeader(http.StatusForbidden)
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			w.Header().Set("Cache-Control", "no-store")
+			if origin := r.Header.Get("Origin"); origin != "" && !sameOrigin(r, publicHost) {
+				jsonErr(w, "forbidden", "cross-origin request not allowed", http.StatusForbidden)
 				return
 			}
-			w.WriteHeader(204)
-			return
+			if r.Method == http.MethodOptions {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
 		}
 		h.ServeHTTP(w, r)
 	})
 }
 
-func sameOrigin(r *http.Request) bool {
+func sameOrigin(r *http.Request, publicHost string) bool {
 	origin := r.Header.Get("Origin")
 	if origin == "" {
-		return true // CLI clients have no Origin; the upload ID remains the capability.
+		return true // CLI clients have no Origin; capabilities remain required.
 	}
 	u, err := url.Parse(origin)
-	// Reject cross-origin requests before they reach a destructive handler.
-	// A reverse proxy must forward the public Host header (see DEPLOY.md).
-	return err == nil && (u.Scheme == "http" || u.Scheme == "https") &&
-		u.Host != "" && u.Host == r.Host && u.User == nil && u.RawQuery == "" && u.Fragment == "" && u.Path == ""
+	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" ||
+		u.Path != "" || u.ForceQuery || len(r.Header.Values("Origin")) != 1 {
+		return false
+	}
+	// A tunnel may rewrite Host. Trust only the explicitly configured HTTPS
+	// authority, never a client-supplied X-Forwarded-Host.
+	if strings.EqualFold(u.Host, publicHost) {
+		return u.Scheme == "https"
+	}
+	return strings.EqualFold(u.Host, r.Host) && (u.Scheme == "https" || (r.TLS == nil && u.Scheme == "http"))
 }
 
 func noCache(h http.Handler) http.Handler {
@@ -181,8 +211,16 @@ func noCache(h http.Handler) http.Handler {
 	})
 }
 
-func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
+func setHTMLSecurityHeaders(w http.ResponseWriter) {
+	w.Header().Set("Content-Security-Policy", htmlCSP)
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "no-cache, max-age=0, must-revalidate")
+}
+
+func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
+	setHTMLSecurityHeaders(w)
 	if r.URL.Path != "/" {
 		data, err := fs.ReadFile(s.web, "web/404.html")
 		if err != nil {
@@ -204,7 +242,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDownloadPage(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Cache-Control", "no-cache, max-age=0, must-revalidate")
+	setHTMLSecurityHeaders(w)
 	data, err := fs.ReadFile(s.web, "web/d.html")
 	if err != nil {
 		http.Error(w, "not found", 404)
@@ -212,1002 +250,6 @@ func (s *Server) handleDownloadPage(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Write(s.injectVersion(data))
-}
-
-// --- uploads ---
-
-type createUploadReq struct {
-	Name       string `json:"name"`
-	Size       int64  `json:"size"`
-	MIME       string `json:"mime"`
-	ExpiryDays int    `json:"expiryDays"`
-	Files      []struct {
-		Name string `json:"name"`
-		Size int64  `json:"size"`
-		MIME string `json:"mime"`
-	} `json:"files"`
-}
-
-func (s *Server) handleUploads(w http.ResponseWriter, r *http.Request) {
-	switch r.Method {
-	case http.MethodPost:
-		s.createUpload(w, r)
-	case http.MethodGet:
-		// list not needed
-		http.Error(w, "not found", 404)
-	default:
-		http.Error(w, "method not allowed", 405)
-	}
-}
-
-func (s *Server) createUpload(w http.ResponseWriter, r *http.Request) {
-	ip := s.clientIP(r)
-	if !s.rl.allow(ip) {
-		if s.tracker != nil {
-			s.tracker.Log("rate limited")
-		}
-		jsonErr(w, "rate_limited", "too many uploads, try later", 429)
-		return
-	}
-	var req createUploadReq
-	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		jsonErr(w, "bad_request", "invalid json", 400)
-		return
-	}
-	// single-file enforcement
-	name, size, mime := req.Name, req.Size, req.MIME
-	if len(req.Files) > 0 {
-		if len(req.Files) != 1 {
-			jsonErr(w, "bad_request", "single file per transfer only", 400)
-			return
-		}
-		name, size, mime = req.Files[0].Name, req.Files[0].Size, req.Files[0].MIME
-	}
-	if name == "" || size <= 0 {
-		jsonErr(w, "bad_request", "name and size required", 400)
-		return
-	}
-	if size > s.cfg.MaxUploadSize {
-		jsonErr(w, "too_large", "file too large", 413)
-		return
-	}
-	if !storage.ValidExpiryDays(req.ExpiryDays) {
-		jsonErr(w, "bad_request", "expiryDays must be 1, 3 or 7", 400)
-		return
-	}
-	if err := s.st.EnsureFreeSpace(size); err != nil {
-		jsonErr(w, "insufficient_storage", err.Error(), 507)
-		return
-	}
-	id := s.st.NewID()
-	qs, err := s.q.AcquireUpload(id, size)
-	if errors.Is(err, queue.ErrQueueFull) {
-		queueFull(w)
-		return
-	}
-	if err != nil {
-		jsonErr(w, "server_error", err.Error(), 500)
-		return
-	}
-	u, err := s.st.CreateUploadWithID(id, name, size, mime, req.ExpiryDays)
-	if err != nil {
-		s.q.Cancel(qs.TicketID)
-		s.syncQueue()
-		jsonErr(w, "server_error", err.Error(), 500)
-		return
-	}
-	if s.tracker != nil && qs.State == string(queue.StateActive) {
-		s.tracker.SetUpload(name, 0, "")
-		s.tracker.Log("upload started")
-	}
-	s.syncQueue()
-	total := s.st.TotalParts(size, s.cfg.ChunkSize)
-	code := 201
-	if qs.State != string(queue.StateActive) {
-		code = 202
-	}
-	writeJSON(w, code, map[string]any{
-		"uploadId":    u.ID,
-		"chunkSize":   s.cfg.ChunkSize,
-		"totalParts":  total,
-		"expiresAt":   u.ExpiresAt,
-		"expiryDays":  u.ExpiryDays,
-		"queue":       qs,
-		"compression": s.compressionOffer(mime),
-	})
-}
-
-func queueFull(w http.ResponseWriter) {
-	w.Header().Set("Retry-After", "30")
-	jsonErr(w, "queue_full", "queue full, try again in 30 seconds", 503)
-}
-
-func (s *Server) handleUploadByID(w http.ResponseWriter, r *http.Request) {
-	// path: /api/uploads/{id} or /api/uploads/{id}/parts/{n} or /api/uploads/{id}/complete
-	path := strings.TrimPrefix(r.URL.Path, "/api/uploads/")
-	parts := strings.Split(path, "/")
-	if len(parts) == 0 || parts[0] == "" {
-		http.Error(w, "not found", 404)
-		return
-	}
-	id := parts[0]
-	// GET status
-	if len(parts) == 1 {
-		if r.Method == http.MethodGet {
-			s.uploadStatus(w, r, id)
-			return
-		}
-		if r.Method == http.MethodDelete {
-			s.deleteUpload(w, r, id)
-			return
-		}
-		http.Error(w, "method not allowed", 405)
-		return
-	}
-	if parts[1] == "parts" && len(parts) == 3 {
-		if r.Method == http.MethodPut {
-			s.uploadPart(w, r, id, parts[2])
-			return
-		}
-		http.Error(w, "method not allowed", 405)
-		return
-	}
-	if parts[1] == "complete" {
-		if r.Method == http.MethodPost {
-			s.completeUpload(w, r, id)
-			return
-		}
-		http.Error(w, "method not allowed", 405)
-		return
-	}
-	http.Error(w, "not found", 404)
-}
-
-func (s *Server) uploadStatus(w http.ResponseWriter, r *http.Request, id string) {
-	u, err := s.st.GetUpload(id)
-	if err != nil {
-		jsonErr(w, "not_found", "upload not found", 404)
-		return
-	}
-	if s.st.IsExpired(u) {
-		s.st.DeleteUpload(id)
-		s.q.CancelTransfer(id)
-		s.syncQueue()
-		jsonErr(w, "expired", "upload expired", 410)
-		return
-	}
-	received, _ := s.st.ReceivedParts(id)
-	total := s.st.TotalParts(u.Size, s.cfg.ChunkSize)
-	resp := map[string]any{
-		"uploadId":      u.ID,
-		"name":          u.Name,
-		"size":          u.Size,
-		"status":        u.Status,
-		"receivedParts": received,
-		"totalParts":    total,
-		"chunkSize":     s.cfg.ChunkSize,
-		"expiresAt":     u.ExpiresAt,
-		"expiryDays":    u.ExpiryDays,
-	}
-	if u.Status == "uploading" {
-		qs, qerr := s.q.AcquireUpload(id, u.Size)
-		if errors.Is(qerr, queue.ErrQueueFull) {
-			queueFull(w)
-			return
-		}
-		if qerr != nil {
-			jsonErr(w, "server_error", qerr.Error(), 500)
-			return
-		}
-		resp["queue"] = qs
-		s.syncQueue()
-	}
-	resp["compression"] = s.compressionOffer(u.MIME)
-	if stored, err := s.st.ListParts(id); err == nil && len(stored) > 0 {
-		resp["partEncoding"] = stored[0].Encoding
-	}
-	writeJSON(w, 200, resp)
-}
-
-func (s *Server) compressionOffer(mime string) string {
-	if s.cfg.CompressionMode != "auto" {
-		return "none"
-	}
-	mime = strings.ToLower(mime)
-	for _, prefix := range []string{"image/", "audio/", "video/"} {
-		if strings.HasPrefix(mime, prefix) {
-			return "none"
-		}
-	}
-	return "gzip"
-}
-
-func (s *Server) uploadPart(w http.ResponseWriter, r *http.Request, id string, partStr string) {
-	// Set the absolute deadline before contending for the part lock, so
-	// waiting behind a stalled transfer cannot extend this request forever.
-	if err := http.NewResponseController(w).SetReadDeadline(time.Now().Add(5 * time.Minute)); err != nil && !errors.Is(err, http.ErrNotSupported) {
-		jsonErr(w, "server_error", "could not set upload deadline", 500)
-		return
-	}
-	mu := s.partLock(id)
-	mu.Lock()
-	defer mu.Unlock()
-	if err := r.Context().Err(); err != nil {
-		return
-	}
-	partNo, err := strconv.Atoi(partStr)
-	if err != nil || partNo < 1 {
-		jsonErr(w, "bad_request", "invalid part number", 400)
-		return
-	}
-	u, err := s.st.GetUpload(id)
-	if err != nil {
-		jsonErr(w, "not_found", "upload not found", 404)
-		return
-	}
-	if s.st.IsExpired(u) {
-		s.st.DeleteUpload(id)
-		s.q.CancelTransfer(id)
-		s.syncQueue()
-		jsonErr(w, "expired", "upload expired", 410)
-		return
-	}
-	if u.Status != "uploading" {
-		jsonErr(w, "bad_request", "upload not in uploading state", 409)
-		return
-	}
-	total := s.st.TotalParts(u.Size, s.cfg.ChunkSize)
-	if partNo > total {
-		jsonErr(w, "bad_request", "part number out of range", 400)
-		return
-	}
-	qs, qerr := s.q.AcquireUpload(id, u.Size)
-	if errors.Is(qerr, queue.ErrQueueFull) {
-		queueFull(w)
-		return
-	}
-	if qerr != nil {
-		jsonErr(w, "server_error", qerr.Error(), 500)
-		return
-	}
-	if qs.State != string(queue.StateActive) {
-		s.syncQueue()
-		writeJSON(w, 202, map[string]any{"queue": qs})
-		return
-	}
-	s.q.TouchUpload(id)
-	s.syncQueue()
-	// Mark activity before reading the body so a long part upload cannot be
-	// mistaken for a stale session by the janitor.
-	s.st.TouchUpload(id)
-	// expected size for this part
-	expected := int64(s.cfg.ChunkSize)
-	if partNo == total {
-		expected = u.Size - int64(total-1)*int64(s.cfg.ChunkSize)
-		if expected <= 0 {
-			expected = u.Size % int64(s.cfg.ChunkSize)
-			if expected == 0 {
-				expected = int64(s.cfg.ChunkSize)
-			}
-		}
-	}
-	encoding := r.Header.Get("X-Part-Encoding")
-	if encoding == "" || encoding == "none" {
-		encoding = storage.EncodingRaw
-	}
-	if encoding != storage.EncodingRaw && encoding != "gzip" {
-		jsonErr(w, "bad_request", "unsupported part encoding", 400)
-		return
-	}
-	if stored, err := s.st.ListParts(id); err != nil {
-		jsonErr(w, "server_error", "could not check part encoding", 500)
-		return
-	} else if len(stored) > 0 && stored[0].Encoding != encoding {
-		jsonErr(w, "bad_request", "part encoding must match the rest of the upload", 400)
-		return
-	} else if len(stored) == 0 && encoding == "gzip" && s.compressionOffer(u.MIME) != "gzip" {
-		jsonErr(w, "bad_request", "gzip not enabled for this upload", 400)
-		return
-	}
-	// Allow deflate overhead on incompressible blocks while bounding the wire body.
-	r.Body = http.MaxBytesReader(w, r.Body, int64(s.cfg.ChunkSize)+64*1024)
-	if err := s.st.EnsureFreeSpace(expected); err != nil {
-		jsonErr(w, "insufficient_storage", err.Error(), 507)
-		return
-	}
-
-	dir := s.st.BlobDir(id)
-	tmp, err := os.CreateTemp(dir, "part-*.tmp")
-	if err != nil {
-		jsonErr(w, "server_error", err.Error(), 500)
-		return
-	}
-	tmpName := tmp.Name()
-	h := newHasher()
-	buf := make([]byte, 64*1024)
-	var written int64
-	// A slow client can take longer than the 60-second lease for one part.
-	// Keep its lane alive while the bounded body is being received.
-	stopLease := make(chan struct{})
-	leaseDone := make(chan struct{})
-	go func() {
-		defer close(leaseDone)
-		ticker := time.NewTicker(20 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-stopLease:
-				return
-			case <-ticker.C:
-				s.q.TouchUpload(id)
-				s.st.TouchUpload(id)
-			}
-		}
-	}()
-	defer func() { close(stopLease); <-leaseDone }()
-	var storedSize int64
-	if encoding == "gzip" {
-		// Copy the bounded encoded body first. gzip.Reader may buffer ahead,
-		// so teeing it directly to disk can silently truncate gzip members.
-		var copyErr error
-		storedSize, copyErr = io.CopyBuffer(tmp, r.Body, buf)
-		if copyErr != nil {
-			tmp.Close()
-			os.Remove(tmpName)
-			jsonErr(w, "bad_request", "invalid encoded body", 400)
-			return
-		}
-		// Decode at most expected+1 bytes and reject trailing gzip members.
-		if _, err := tmp.Seek(0, io.SeekStart); err != nil {
-			tmp.Close()
-			os.Remove(tmpName)
-			jsonErr(w, "server_error", "seek failed", 500)
-			return
-		}
-		buffered := bufio.NewReader(tmp)
-		check, err := gzip.NewReader(buffered)
-		if err == nil {
-			check.Multistream(false)
-			written, err = io.CopyBuffer(h, io.LimitReader(check, expected+1), buf)
-			if closeErr := check.Close(); err == nil {
-				err = closeErr
-			}
-		}
-		if err == nil {
-			if _, trailing := buffered.Peek(1); trailing != io.EOF {
-				err = errors.New("trailing gzip bytes")
-			}
-		}
-		if err != nil || written != expected {
-			tmp.Close()
-			os.Remove(tmpName)
-			jsonErr(w, "bad_request", "invalid gzip part or decoded size", 400)
-			return
-		}
-	} else {
-		for {
-			n, rerr := r.Body.Read(buf)
-			if n > 0 {
-				if _, werr := tmp.Write(buf[:n]); werr != nil {
-					tmp.Close()
-					os.Remove(tmpName)
-					jsonErr(w, "server_error", werr.Error(), 500)
-					return
-				}
-				h.Write(buf[:n])
-				written += int64(n)
-			}
-			if rerr == io.EOF {
-				break
-			}
-			if rerr != nil {
-				tmp.Close()
-				os.Remove(tmpName)
-				jsonErr(w, "bad_request", rerr.Error(), 400)
-				return
-			}
-		}
-		storedSize = written
-	}
-	tmp.Close()
-	if written == 0 {
-		os.Remove(tmpName)
-		jsonErr(w, "bad_request", "empty part", 400)
-		return
-	}
-	if written != expected {
-		os.Remove(tmpName)
-		jsonErr(w, "bad_request", "incorrect part size", 400)
-		return
-	}
-	checksum := h.SumHex()
-	if supplied := strings.TrimPrefix(strings.ToLower(r.Header.Get("X-Checksum")), "sha256:"); supplied != "" && supplied != checksum {
-		os.Remove(tmpName)
-		jsonErr(w, "checksum_mismatch", "part checksum mismatch", 400)
-		return
-	}
-	// idempotency: if part exists
-	if existing, err := s.st.GetPart(id, partNo); err == nil {
-		if existing.Checksum == checksum && existing.Size == written {
-			if info, statErr := os.Stat(existing.Path); statErr != nil || info.Size() != existing.StoredSize {
-				os.Remove(tmpName)
-				jsonErr(w, "corrupt_part", "stored part missing or truncated", 409)
-				return
-			}
-			os.Remove(tmpName)
-			w.WriteHeader(204)
-			return
-		}
-		// A part already acknowledged might be in use by completion; replacing
-		// it in place would invalidate the checksum. The client must start over.
-		os.Remove(tmpName)
-		jsonErr(w, "conflict", "part already uploaded with different content", 409)
-		return
-	} else if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, sql.ErrNoRows) {
-		os.Remove(tmpName)
-		jsonErr(w, "server_error", "could not read part metadata", 500)
-		return
-	}
-	finalPath := filepath.Join(dir, fmt.Sprintf("part-%06d", partNo))
-	if err := os.Rename(tmpName, finalPath); err != nil {
-		os.Remove(tmpName)
-		jsonErr(w, "server_error", err.Error(), 500)
-		return
-	}
-	if err := s.st.AddEncodedPart(id, partNo, written, storedSize, encoding, checksum, finalPath); err != nil {
-		os.Remove(finalPath)
-		jsonErr(w, "server_error", err.Error(), 500)
-		return
-	}
-	if s.tracker != nil {
-		receivedBytes := s.st.ReceivedBytes(id)
-		s.q.UpdateUpload(id, receivedBytes)
-		progress := float64(receivedBytes) / float64(u.Size)
-		s.tracker.SetUpload(u.Name, progress, "")
-	} else {
-		s.q.UpdateUpload(id, s.st.ReceivedBytes(id))
-	}
-	s.syncQueue()
-	w.WriteHeader(204)
-}
-
-func (s *Server) completeUpload(w http.ResponseWriter, r *http.Request, id string) {
-	mu := s.partLock(id)
-	mu.Lock()
-	defer mu.Unlock()
-	u, err := s.st.GetUpload(id)
-	if err != nil {
-		jsonErr(w, "not_found", "upload not found", 404)
-		return
-	}
-	if s.st.IsExpired(u) {
-		s.st.DeleteUpload(id)
-		s.q.CancelTransfer(id)
-		s.syncQueue()
-		jsonErr(w, "expired", "upload expired", 410)
-		return
-	}
-	if u.Status != "uploading" {
-		jsonErr(w, "bad_request", "upload not in uploading state", 409)
-		return
-	}
-	parts, err := s.st.ListParts(id)
-	if err != nil {
-		jsonErr(w, "server_error", err.Error(), 500)
-		return
-	}
-	total := s.st.TotalParts(u.Size, s.cfg.ChunkSize)
-	if len(parts) != total {
-		jsonErr(w, "incomplete", fmt.Sprintf("expected %d parts, got %d", total, len(parts)), 400)
-		return
-	}
-	var sum int64
-	for i, p := range parts {
-		if p.PartNo != i+1 || p.Size != min64(int64(s.cfg.ChunkSize), u.Size-int64(i)*int64(s.cfg.ChunkSize)) {
-			jsonErr(w, "incomplete", "part order or size mismatch", 400)
-			return
-		}
-		sum += p.Size
-	}
-	if sum != u.Size {
-		jsonErr(w, "incomplete", "size mismatch", 400)
-		return
-	}
-	// Verify persisted bytes against their upload-time checksums while computing
-	// the full-file digest. Part hashes cannot be combined to produce SHA256(file).
-	h := newHasher()
-	buf := make([]byte, 64*1024)
-	for _, p := range parts {
-		f, err := os.Open(p.Path)
-		if err != nil {
-			jsonErr(w, "server_error", err.Error(), 500)
-			return
-		}
-		partHash := newHasher()
-		var reader io.Reader = f
-		var gz *gzip.Reader
-		if p.Encoding == "gzip" {
-			gz, err = gzip.NewReader(f)
-			if err != nil {
-				f.Close()
-				jsonErr(w, "corrupt_part", "invalid gzip part", 409)
-				return
-			}
-			reader = gz
-		} else if p.Encoding != storage.EncodingRaw {
-			f.Close()
-			jsonErr(w, "corrupt_part", "unknown part encoding", 409)
-			return
-		}
-		n, copyErr := io.CopyBuffer(io.MultiWriter(h, partHash), reader, buf)
-		if gz != nil {
-			_ = gz.Close()
-		}
-		closeErr := f.Close()
-		if copyErr != nil || closeErr != nil {
-			jsonErr(w, "corrupt_part", "could not decode or read part", 409)
-			return
-		}
-		if n != p.Size || p.Checksum != "" && partHash.SumHex() != p.Checksum {
-			jsonErr(w, "corrupt_part", "part checksum or size mismatch", 409)
-			return
-		}
-	}
-	full := h.SumHex()
-	if err := s.st.CompleteUpload(id, full); err != nil {
-		jsonErr(w, "server_error", err.Error(), 500)
-		return
-	}
-	s.q.ReleaseUpload(id)
-	s.syncQueue()
-	if s.tracker != nil {
-		s.tracker.SetUpload(u.Name, 1, "")
-		s.tracker.Log("upload done")
-		go func(name string) {
-			time.Sleep(3 * time.Second)
-			s.tracker.ClearUploadIf(name)
-		}(u.Name)
-	}
-	base := s.cfg.BaseURL
-	if base == "" {
-		proto := "http"
-		if r.TLS != nil {
-			proto = "https"
-		}
-		host := r.Host
-		if s.cfg.TrustProxy {
-			if r.Header.Get("X-Forwarded-Proto") == "https" {
-				proto = "https"
-			}
-			if forwarded := r.Header.Get("X-Forwarded-Host"); forwarded != "" {
-				host = forwarded
-			}
-		}
-		base = proto + "://" + host
-	}
-	writeJSON(w, 200, map[string]any{
-		"downloadUrl": fmt.Sprintf("%s/d/%s", strings.TrimRight(base, "/"), id),
-		"expiresAt":   u.ExpiresAt,
-		"expiryDays":  u.ExpiryDays,
-	})
-}
-
-func (s *Server) deleteUpload(w http.ResponseWriter, r *http.Request, id string) {
-	if s.cfg.AdminToken != "" {
-		if !s.adminAuthorized(r) {
-			jsonErr(w, "unauthorized", "admin token required", 401)
-			return
-		}
-	}
-	s.q.CancelTransfer(id)
-	s.syncQueue()
-	s.st.DeleteUpload(id)
-	if s.tracker != nil {
-		s.tracker.ClearUpload()
-	}
-	w.WriteHeader(204)
-}
-
-func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
-	id := strings.TrimPrefix(r.URL.Path, "/api/downloads/")
-	id = strings.TrimRight(id, "/")
-	// support /info and /queue suffixes
-	infoOnly := false
-	queueOnly := false
-	if strings.HasSuffix(id, "/info") {
-		id = strings.TrimSuffix(id, "/info")
-		infoOnly = true
-	}
-	if strings.HasSuffix(id, "/queue") {
-		id = strings.TrimSuffix(id, "/queue")
-		queueOnly = true
-	}
-	u, err := s.st.GetUpload(id)
-	if err != nil {
-		jsonErr(w, "not_found", "not found", 404)
-		return
-	}
-	if s.st.IsExpired(u) {
-		s.st.DeleteUpload(id)
-		s.q.CancelTransfer(id)
-		s.syncQueue()
-		if s.tracker != nil {
-			s.tracker.Log("link expired")
-		}
-		jsonErr(w, "expired", "expired", 410)
-		return
-	}
-	if u.Status != "ready" {
-		jsonErr(w, "not_found", "not ready", 404)
-		return
-	}
-	if infoOnly {
-		writeJSON(w, 200, map[string]any{
-			"id": u.ID, "name": u.Name, "size": u.Size, "mime": u.MIME,
-			"expiresAt": u.ExpiresAt, "expiryDays": u.ExpiryDays,
-			"downloads": u.DownloadCount, "downloadLimit": u.DownloadLimit,
-		})
-		return
-	}
-	if u.DownloadLimit > 0 && u.DownloadCount >= u.DownloadLimit {
-		jsonErr(w, "rate_limited", "download limit reached", 429)
-		return
-	}
-	// Validate requests before reserving a download lane. An invalid Range or
-	// invalid part metadata must not strand a queue ticket until its lease expires.
-	var start, end int64
-	var ranged bool
-	var parts []storage.Part
-	if !queueOnly {
-		var valid bool
-		start, end, ranged, valid = parseSingleRange(r.Header.Get("Range"), u.Size)
-		if !valid {
-			w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", u.Size))
-			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
-			return
-		}
-		parts, err = s.st.ListParts(id)
-		if err != nil || len(parts) != s.st.TotalParts(u.Size, s.cfg.ChunkSize) {
-			jsonErr(w, "server_error", "no parts", 500)
-			return
-		}
-		var logicalSize int64
-		for i, p := range parts {
-			if p.PartNo != i+1 || p.Size != min64(int64(s.cfg.ChunkSize), u.Size-int64(i)*int64(s.cfg.ChunkSize)) || p.StoredSize <= 0 || p.Encoding != storage.EncodingRaw && p.Encoding != "gzip" {
-				jsonErr(w, "server_error", "invalid part metadata", 500)
-				return
-			}
-			if p.Encoding == storage.EncodingRaw && p.StoredSize != p.Size {
-				jsonErr(w, "server_error", "invalid raw part size", 500)
-				return
-			}
-			logicalSize += p.Size
-		}
-		if logicalSize != u.Size {
-			jsonErr(w, "server_error", "part size mismatch", 500)
-			return
-		}
-	}
-	key := s.downloadKey(r, id)
-	qs, qerr := s.q.AcquireDownload(key, id, u.Size)
-	if errors.Is(qerr, queue.ErrQueueFull) {
-		queueFull(w)
-		return
-	}
-	if qerr != nil {
-		jsonErr(w, "server_error", qerr.Error(), 500)
-		return
-	}
-	if queueOnly {
-		s.syncQueue()
-		code := 200
-		if qs.State != string(queue.StateActive) {
-			code = 202
-		}
-		writeJSON(w, code, qs)
-		return
-	}
-	if qs.State != string(queue.StateActive) {
-		s.syncQueue()
-		writeJSON(w, 202, qs)
-		return
-	}
-	s.q.TouchDownload(key)
-	s.syncQueue()
-	var qPending int64
-	lastQueueReport := time.Now()
-	streaming := false
-	failed := false
-	defer func() {
-		if !streaming || failed {
-			s.q.ReleaseDownload(key)
-		}
-		if qPending > 0 {
-			s.q.AddDownloadBytes(key, qPending)
-		}
-		s.syncQueue()
-	}()
-	// content type
-	ct := u.MIME
-	if ct == "" {
-		ct = "application/octet-stream"
-	}
-	w.Header().Set("Content-Type", ct)
-	w.Header().Set("Vary", "Accept-Encoding, X-Transfer-Accept-Compressed")
-	w.Header().Set("Content-Disposition", attachmentDisposition(u.Name))
-	w.Header().Set("Cache-Control", "private, no-store")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	if s.tracker != nil {
-		s.tracker.SetDownload(u.Name, 0, "")
-		s.tracker.Log("download started")
-		defer func() {
-			if failed || !streaming {
-				s.tracker.ClearDownload()
-				if failed {
-					s.tracker.Log("download interrupted")
-				}
-				return
-			}
-			s.tracker.SetDownload(u.Name, 1, "")
-			s.tracker.Log("download done")
-			go func(name string) {
-				time.Sleep(3 * time.Second)
-				s.tracker.ClearDownloadIf(name)
-			}(u.Name)
-		}()
-	}
-
-	w.Header().Set("Accept-Ranges", "bytes")
-	// Avoid a full stat pass over thousands of parts for every GET: the
-	// completed upload already verified every part. Streaming failures leave
-	// an incomplete response body, not a successful download.
-	if err := s.st.IncrementDownload(id); err != nil {
-		s.q.ReleaseDownload(key)
-		if errors.Is(err, storage.ErrDownloadLimit) {
-			jsonErr(w, "rate_limited", "download limit reached", 429)
-		} else {
-			jsonErr(w, "server_error", "could not record download", 500)
-		}
-		return
-	}
-	status := 200
-	if ranged {
-		status = 206
-	}
-	length := end - start + 1
-	fullBody := status == 200 && start == 0 && end == u.Size-1
-	// Browser downloads (including native navigation) must receive a stable
-	// identity representation: clients may issue Range after a full response.
-	// An explicit opt-in is required for the gzip wire fast path.
-	allGzip := !ranged && r.Header.Get("X-Transfer-Accept-Compressed") == "gzip" && acceptsGzip(r.Header.Get("Accept-Encoding"))
-	var compressedLength int64
-	for _, p := range parts {
-		if p.Encoding != "gzip" {
-			allGzip = false
-		}
-		compressedLength += p.StoredSize
-	}
-	if allGzip {
-		w.Header().Del("Accept-Ranges")
-		w.Header().Set("Content-Encoding", "gzip")
-		w.Header().Set("Content-Length", strconv.FormatInt(compressedLength, 10))
-		w.WriteHeader(200)
-		streaming = true
-		var sent int64
-		for _, p := range parts {
-			f, err := os.Open(p.Path)
-			if err != nil {
-				failed = true
-				return
-			}
-			n, err := io.CopyN(w, f, p.StoredSize)
-			f.Close()
-			if err != nil {
-				failed = true
-				return
-			}
-			sent += n
-			s.q.AddDownloadBytes(key, p.Size)
-		}
-		if sent == compressedLength && !failed {
-			s.q.ReleaseDownload(key)
-			s.syncQueue()
-		}
-		return
-	}
-	w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
-	if status == 206 {
-		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, u.Size))
-		w.WriteHeader(206)
-	} else {
-		w.WriteHeader(200)
-	}
-	streaming = true
-
-	// stream parts
-	var pos int64
-	var sent int64
-	lastReport := time.Now()
-	buf := make([]byte, 64*1024)
-	for _, p := range parts {
-		partStart := pos
-		partEnd := pos + p.Size - 1
-		pos += p.Size
-		// intersection with [start,end]
-		lo := max64(partStart, start)
-		hh := min64(partEnd, end)
-		if lo > hh {
-			continue
-		}
-		f, err := os.Open(p.Path)
-		if err != nil {
-			failed = true
-			return
-		}
-		var reader io.Reader = f
-		var gz *gzip.Reader
-		if p.Encoding == "gzip" {
-			gz, err = gzip.NewReader(bufio.NewReader(f))
-			if err != nil {
-				f.Close()
-				failed = true
-				return
-			}
-			reader = gz
-		} else if p.Encoding != storage.EncodingRaw {
-			f.Close()
-			failed = true
-			return
-		}
-		closePart := func() {
-			if gz != nil {
-				gz.Close()
-			}
-			f.Close()
-		}
-		offset := lo - partStart
-		if _, err := io.CopyN(io.Discard, reader, offset); err != nil {
-			closePart()
-			failed = true
-			return
-		}
-		toCopy := hh - lo + 1
-		// copy toCopy bytes
-		remaining := toCopy
-		for remaining > 0 {
-			n := int64(len(buf))
-			if n > remaining {
-				n = remaining
-			}
-			nn, err := reader.Read(buf[:n])
-			if nn == 0 && err == nil {
-				closePart()
-				failed = true
-				return
-			}
-			if nn > 0 {
-				if _, werr := w.Write(buf[:nn]); werr != nil {
-					closePart()
-					failed = true
-					return
-				}
-				sent += int64(nn)
-				qPending += int64(nn)
-				if s.tracker != nil && time.Since(lastReport) > 250*time.Millisecond {
-					s.tracker.SetDownload(u.Name, float64(sent)/float64(length), "")
-					lastReport = time.Now()
-				}
-				if time.Since(lastQueueReport) > 250*time.Millisecond {
-					s.q.AddDownloadBytes(key, qPending)
-					qPending = 0
-					lastQueueReport = time.Now()
-				}
-				remaining -= int64(nn)
-			}
-			if err != nil && remaining > 0 {
-				closePart()
-				failed = true
-				return
-			}
-		}
-		closePart()
-	}
-	// A complete, non-Range download holds no resume place: free the lane now.
-	if qPending > 0 {
-		s.q.AddDownloadBytes(key, qPending)
-		qPending = 0
-	}
-	if fullBody && !failed && sent == length {
-		s.q.ReleaseDownload(key)
-		s.syncQueue()
-	}
-}
-
-func acceptsGzip(header string) bool {
-	for _, item := range strings.Split(header, ",") {
-		parts := strings.Split(strings.TrimSpace(item), ";")
-		if !strings.EqualFold(strings.TrimSpace(parts[0]), "gzip") {
-			continue
-		}
-		for _, param := range parts[1:] {
-			param = strings.TrimSpace(param)
-			if strings.HasPrefix(param, "q=") {
-				q, err := strconv.ParseFloat(strings.TrimPrefix(param, "q="), 64)
-				return err == nil && q > 0 && q <= 1
-			}
-		}
-		return true
-	}
-	return false
-}
-
-func attachmentDisposition(name string) string {
-	// Strip controls and path separators; quote an ASCII fallback and retain
-	// Unicode names through RFC 5987 filename*.
-	var fallback strings.Builder
-	for _, ch := range name {
-		if ch < 32 || ch == 127 || ch == '/' || ch == '\\' {
-			continue
-		}
-		if ch >= 128 {
-			fallback.WriteByte('_')
-		} else {
-			fallback.WriteRune(ch)
-		}
-	}
-	if fallback.Len() == 0 {
-		fallback.WriteString("download")
-	}
-	return fmt.Sprintf("attachment; filename=%q; filename*=UTF-8''%s", fallback.String(), url.PathEscape(name))
-}
-
-// parseSingleRange accepts exactly one HTTP byte range. Invalid or unsupported
-// range syntax is rejected instead of silently returning the wrong bytes.
-func parseSingleRange(value string, size int64) (start, end int64, ranged, valid bool) {
-	if value == "" {
-		return 0, size - 1, false, size > 0
-	}
-	if size <= 0 || !strings.HasPrefix(value, "bytes=") || strings.Contains(value, ",") {
-		return 0, 0, true, false
-	}
-	fields := strings.Split(value[len("bytes="):], "-")
-	if len(fields) != 2 || fields[0] == "" && fields[1] == "" {
-		return 0, 0, true, false
-	}
-	if fields[0] == "" {
-		suffix, err := strconv.ParseUint(fields[1], 10, 64)
-		if err != nil || suffix == 0 {
-			return 0, 0, true, false
-		}
-		if suffix >= uint64(size) {
-			return 0, size - 1, true, true
-		}
-		return size - int64(suffix), size - 1, true, true
-	}
-	a, err := strconv.ParseInt(fields[0], 10, 64)
-	if err != nil || a < 0 || a >= size {
-		return 0, 0, true, false
-	}
-	b := size - 1
-	if fields[1] != "" {
-		parsed, err := strconv.ParseInt(fields[1], 10, 64)
-		if err != nil || parsed < a {
-			return 0, 0, true, false
-		}
-		if parsed < b {
-			b = parsed
-		}
-	}
-	return a, b, true, true
-}
-
-func (s *Server) downloadKey(r *http.Request, id string) string {
-	ua := r.UserAgent()
-	if len(ua) > 128 {
-		ua = ua[:128]
-	}
-	return s.clientIP(r) + "|" + ua + "|" + id
 }
 
 func (s *Server) handleQueueStatus(w http.ResponseWriter, r *http.Request) {
@@ -1252,25 +294,70 @@ func (s *Server) handleQueueTicket(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAdminUploads(w http.ResponseWriter, r *http.Request) {
-	if s.cfg.AdminToken != "" {
-		if !s.adminAuthorized(r) {
-			jsonErr(w, "unauthorized", "admin token required", 401)
-			return
-		}
-	}
-	if r.Method == http.MethodGet {
-		list, err := s.st.ListUploads()
-		if err != nil {
-			jsonErr(w, "server_error", err.Error(), 500)
-			return
-		}
-		writeJSON(w, 200, list)
+	if s.cfg.AdminToken == "" {
+		jsonErr(w, "forbidden", "admin interface disabled", http.StatusForbidden)
 		return
 	}
-	http.Error(w, "method not allowed", 405)
+	if !s.adminAuthorized(r) {
+		jsonErr(w, "unauthorized", "admin token required", 401)
+		return
+	}
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", 405)
+		return
+	}
+	limit, offset := adminListWindow(r)
+	list, err := s.st.ListTransferSummaries(limit, offset)
+	if err != nil {
+		serverError(w)
+		return
+	}
+	out := make([]map[string]any, 0, len(list))
+	for _, t := range list {
+		out = append(out, map[string]any{
+			"uploadId":        t.ID,
+			"status":          t.Status,
+			"count":           t.Count,
+			"compressionMode": t.CompressionMode,
+			"size":            t.Size,
+			"expiresAt":       t.ExpiresAt,
+			"expiryDays":      t.ExpiryDays,
+			"createdAt":       t.CreatedAt,
+			"updatedAt":       t.UpdatedAt,
+			"downloads":       t.DownloadCount,
+			"downloadLimit":   t.DownloadLimit,
+		})
+	}
+	writeJSON(w, 200, out)
+}
+
+// adminListWindow parses bounded pagination: limit defaults to 100, is capped
+// at 200, and non-positive/invalid values fall back to the default; negative or
+// invalid offsets become zero. The response remains a JSON array of summaries
+// ordered newest first (created_at DESC, id DESC).
+func adminListWindow(r *http.Request) (limit, offset int) {
+	limit = storage.DefaultTransferListLimit
+	q := r.URL.Query()
+	if v := q.Get("limit"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			limit = n
+			if limit > storage.MaxTransferListLimit {
+				limit = storage.MaxTransferListLimit
+			}
+		}
+	}
+	if v := q.Get("offset"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			offset = n
+		}
+	}
+	return limit, offset
 }
 
 func (s *Server) adminAuthorized(r *http.Request) bool {
+	if s.cfg.AdminToken == "" {
+		return false
+	}
 	return subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+s.cfg.AdminToken)) == 1
 }
 
@@ -1298,6 +385,15 @@ func (s *Server) clientIP(r *http.Request) string {
 	return host
 }
 
+// Keep storage paths, SQL errors and capacity details out of public responses.
+func serverError(w http.ResponseWriter) {
+	jsonErr(w, "server_error", "internal server error", http.StatusInternalServerError)
+}
+
+func insufficientStorage(w http.ResponseWriter) {
+	jsonErr(w, "insufficient_storage", "insufficient storage", http.StatusInsufficientStorage)
+}
+
 func jsonErr(w http.ResponseWriter, code, msg string, status int) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
@@ -1316,11 +412,52 @@ func max64(a, b int64) int64 {
 	}
 	return b
 }
+
 func min64(a, b int64) int64 {
 	if a < b {
 		return a
 	}
 	return b
+}
+
+// parseSingleRange accepts exactly one HTTP byte range. Invalid or unsupported
+// range syntax is rejected instead of silently returning the wrong bytes.
+func parseSingleRange(value string, size int64) (start, end int64, ranged, valid bool) {
+	if value == "" {
+		return 0, size - 1, false, size > 0
+	}
+	if size <= 0 || !strings.HasPrefix(value, "bytes=") || strings.Contains(value, ",") {
+		return 0, 0, true, false
+	}
+	fields := strings.Split(value[len("bytes="):], "-")
+	if len(fields) != 2 || fields[0] == "" && fields[1] == "" {
+		return 0, 0, true, false
+	}
+	if fields[0] == "" {
+		suffix, err := strconv.ParseUint(fields[1], 10, 64)
+		if err != nil || suffix == 0 {
+			return 0, 0, true, false
+		}
+		if suffix >= uint64(size) {
+			return 0, size - 1, true, true
+		}
+		return size - int64(suffix), size - 1, true, true
+	}
+	a, err := strconv.ParseInt(fields[0], 10, 64)
+	if err != nil || a < 0 || a >= size {
+		return 0, 0, true, false
+	}
+	b := size - 1
+	if fields[1] != "" {
+		parsed, err := strconv.ParseInt(fields[1], 10, 64)
+		if err != nil || parsed < a {
+			return 0, 0, true, false
+		}
+		if parsed < b {
+			b = parsed
+		}
+	}
+	return a, b, true, true
 }
 
 type hasher struct {
@@ -1334,4 +471,14 @@ func newHasher() *hasher {
 func (h *hasher) Write(b []byte) (int, error) { return h.h.Write(b) }
 func (h *hasher) SumHex() string {
 	return fmt.Sprintf("%x", h.h.Sum(nil))
+}
+
+// NewResumeToken returns a random opaque continuation token.
+func newResumeToken() string { return rand.Text() }
+
+func quoteETag(hexDigest string) string {
+	if hexDigest == "" {
+		return ""
+	}
+	return `"` + hexDigest + `"`
 }

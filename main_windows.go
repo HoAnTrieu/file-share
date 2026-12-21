@@ -3,13 +3,16 @@
 package main
 
 import (
+	"context"
 	"embed"
 	"flag"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"gioui.org/app"
@@ -18,6 +21,7 @@ import (
 	"transfer/internal/control"
 	"transfer/internal/gui"
 	"transfer/internal/httpx"
+	"transfer/internal/lanhttps"
 	"transfer/internal/portcfg"
 	"transfer/internal/status"
 	"transfer/internal/storage"
@@ -81,13 +85,11 @@ func main() {
 		AdminToken:         *adminToken,
 		ShortExpirySeconds: *shortExpiry,
 		ChunkSize:          4 * 1024 * 1024,
-		MaxUploadSize:      10 * 1024 * 1024 * 1024,
-		DefaultExpiryDays:  7,
 		TrustProxy:         os.Getenv("TRUST_PROXY") == "1",
 		MaxUploads:         config.EnvInt("MAX_UPLOADS", 1, 1, 4),
 		MaxDownloads:       config.EnvInt("MAX_DOWNLOADS", 1, 1, 4),
 		Version:            version,
-		CompressionMode:    os.Getenv("COMPRESS"),
+		CompressionMode:    config.CompressionMode(os.LookupEnv("COMPRESS")),
 	}
 
 	tracker := status.New()
@@ -106,10 +108,48 @@ func main() {
 	srv := httpx.New(cfg, st, webFS, tracker)
 	ctl := control.New(cfg.Listen, srv.Handler(), tracker, srv.RunCleanup)
 	_ = ctl.Start()
+	lanURL := os.Getenv("LAN_HTTPS_URL")
+	var lanMu sync.Mutex
+	var lanListener *lanhttps.Listener
+	startLAN := func() error {
+		lanMu.Lock()
+		defer lanMu.Unlock()
+		if lanListener != nil || lanURL == "" {
+			return nil
+		}
+		l, err := lanhttps.Start(cfg.DataDir, lanURL, srv.Handler())
+		if err != nil {
+			return err
+		}
+		lanListener = l
+		return nil
+	}
+	stopLAN := func() error {
+		lanMu.Lock()
+		defer lanMu.Unlock()
+		if lanListener == nil {
+			return nil
+		}
+		if err := lanListener.Shutdown(context.Background()); err != nil {
+			return err
+		}
+		lanListener = nil
+		return nil
+	}
+	getLAN := func() *lanhttps.Listener {
+		lanMu.Lock()
+		defer lanMu.Unlock()
+		return lanListener
+	}
+	if err := startLAN(); err != nil {
+		recordLANFailure(tracker, ctl.Running())
+	} else if lan := getLAN(); lan != nil {
+		recordLANReady(tracker, ctl.Running(), lan)
+	}
 
 	if ctl.Running() {
 		p := ctl.Port()
-		tracker.SetURLs(urlsForPort(cfg.BaseURL, p))
+		tracker.SetURLs(urlsForPortWithLAN(cfg.BaseURL, p, getLAN()))
 		logShare(tracker, p)
 	}
 
@@ -150,19 +190,33 @@ func main() {
 			if err := portcfg.Save(portFile, p); err != nil {
 				tracker.Log("error: save port: " + err.Error())
 			}
-			tracker.SetURLs(urlsForPort(cfg.BaseURL, p))
+			tracker.SetURLs(urlsForPortWithLAN(cfg.BaseURL, p, getLAN()))
 			logShare(tracker, p)
 			return nil
 		},
 		Restart: func() error {
+			if err := stopLAN(); err != nil {
+				return err
+			}
 			if err := ctl.Restart(); err != nil {
+				if startErr := startLAN(); startErr != nil {
+					recordLANFailure(tracker, ctl.Running())
+				}
+				tracker.SetURLs(urlsForPortWithLAN(cfg.BaseURL, ctl.Port(), getLAN()))
 				return err
 			}
 			srv.ResetQueue()
+			if err := startLAN(); err != nil {
+				recordLANFailure(tracker, ctl.Running())
+			} else if lan := getLAN(); lan != nil {
+				recordLANReady(tracker, ctl.Running(), lan)
+			}
+			tracker.SetURLs(urlsForPortWithLAN(cfg.BaseURL, ctl.Port(), getLAN()))
 			return nil
 		},
 		Cleanup: func() (storage.CleanupResult, error) { return ctl.Cleanup() },
 	}, func() {
+		_ = stopLAN()
 		ctl.Stop()
 		st.Close()
 		os.Exit(0)
@@ -181,6 +235,21 @@ func urlsForPort(baseURL string, port int) []string {
 	}
 	urls = append(urls, "http://localhost"+suffix)
 	return urls
+}
+
+func urlsForPortWithLAN(baseURL string, port int, lan *lanhttps.Listener) []string {
+	return lanhttps.OriginsWithListener(urlsForPort(baseURL, port), lan)
+}
+
+func recordLANFailure(tracker *status.Tracker, running bool) {
+	tracker.SetServer(running, fmt.Errorf("LAN HTTPS unavailable"))
+	tracker.Log("error: LAN HTTPS unavailable; check LAN_HTTPS_URL, port and CA files")
+}
+
+func recordLANReady(tracker *status.Tracker, running bool, lan *lanhttps.Listener) {
+	tracker.SetServer(running, nil)
+	tracker.Log("LAN HTTPS: " + lan.URL())
+	tracker.Log("export and trust /data/lan-tls/ca.crt; never share ca.key")
 }
 
 func logShare(tracker *status.Tracker, port int) {

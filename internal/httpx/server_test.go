@@ -2,23 +2,38 @@ package httpx
 
 import (
 	"bytes"
-	"compress/gzip"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"testing/fstest"
+	"testing/iotest"
 	"time"
 
 	"transfer/internal/config"
 	"transfer/internal/status"
 	"transfer/internal/storage"
 )
+
+func execFixture(t *testing.T, srv *Server, query string, args ...any) {
+	t.Helper()
+	db, err := sql.Open("sqlite", filepath.Join(srv.cfg.DataDir, "meta.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(query, args...); err != nil {
+		t.Fatalf("SQL fixture: %v", err)
+	}
+}
 
 func newTestServer(t *testing.T) (*Server, string) {
 	return newTestServerCaps(t, 4, 4)
@@ -32,71 +47,140 @@ func newTestServerCaps(t *testing.T, up, down int) (*Server, string) {
 		t.Fatal(err)
 	}
 	cfg := config.Config{
-		DataDir: dir, ChunkSize: 1024, MaxUploadSize: 1 << 30,
+		DataDir: dir, ChunkSize: 4 * 1024 * 1024,
 		ShortExpirySeconds: 0, MaxUploads: up, MaxDownloads: down,
 	}
-	// embed FS not needed for API tests; use empty
-	var web interface{ ReadFile(string) ([]byte, error) }
-	_ = web
-	// Server requires embed.FS; pass zero value (tests only API)
 	srv := New(cfg, st, fstest.MapFS{}, nil)
 	t.Cleanup(func() { st.Close(); os.RemoveAll(dir) })
 	return srv, dir
 }
 
-// fstest.MapFS used above
+type testSess struct {
+	id, token, ticket string
+	chunk             int
+}
+
+func sessFrom(t *testing.T, out map[string]any) testSess {
+	t.Helper()
+	s := testSess{}
+	var ok bool
+	if s.id, ok = out["uploadId"].(string); !ok || s.id == "" {
+		t.Fatalf("missing uploadId: %v", out)
+	}
+	if s.token, ok = out["writeToken"].(string); !ok || s.token == "" {
+		t.Fatalf("missing writeToken: %v", out)
+	}
+	if q, ok := out["queue"].(map[string]any); ok {
+		s.ticket, _ = q["ticketId"].(string)
+	}
+	if c, ok := out["chunkSize"].(float64); ok {
+		s.chunk = int(c)
+	}
+	return s
+}
+
+func postUploadCount(t *testing.T, ts *httptest.Server, count int) (int, map[string]any) {
+	t.Helper()
+	body := fmt.Sprintf(`{"version":"e2ee-v1","count":%d,"expiryDays":7}`, count)
+	resp, err := http.Post(ts.URL+"/api/uploads", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var out map[string]any
+	json.NewDecoder(resp.Body).Decode(&out)
+	return resp.StatusCode, out
+}
+
+func postUpload(t *testing.T, ts *httptest.Server, _ string) (int, map[string]any) {
+	t.Helper()
+	return postUploadCount(t, ts, 1)
+}
+
+func putRecord(t *testing.T, base string, s testSess, n int, data []byte) int {
+	t.Helper()
+	req, err := http.NewRequest("PUT", fmt.Sprintf("%s/api/uploads/%s/parts/%d", base, s.id, n), bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.Header.Set("X-Write-Token", s.token)
+	req.Header.Set("X-Upload-Ticket", s.ticket)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	return resp.StatusCode
+}
+
+func completeRecord(t *testing.T, base string, s testSess, manifest []byte) (int, string) {
+	t.Helper()
+	req, err := http.NewRequest("POST", fmt.Sprintf("%s/api/uploads/%s/complete", base, s.id), bytes.NewReader(manifest))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.Header.Set("X-Write-Token", s.token)
+	req.Header.Set("X-Upload-Ticket", s.ticket)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var out map[string]any
+	json.NewDecoder(resp.Body).Decode(&out)
+	etag, _ := out["etag"].(string)
+	return resp.StatusCode, etag
+}
+
+func uploadAndComplete(t *testing.T, ts *httptest.Server, s testSess, record []byte) string {
+	t.Helper()
+	if code := putRecord(t, ts.URL, s, 1, record); code != 204 {
+		t.Fatalf("put record: %d", code)
+	}
+	code, etag := completeRecord(t, ts.URL, s, []byte("encrypted-manifest"))
+	if code != 200 || etag == "" {
+		t.Fatalf("complete: %d %q", code, etag)
+	}
+	return etag
+}
+
+func makeRecord(n int) []byte {
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = byte('a' + i%23)
+	}
+	return b
+}
 
 func TestRoundTrip(t *testing.T) {
 	srv, _ := newTestServer(t)
+	srv.tracker = status.New()
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	data := bytes.Repeat([]byte("a"), 5000)
-	// create
-	body, _ := json.Marshal(map[string]any{"name": "f.bin", "size": len(data), "mime": "application/octet-stream", "expiryDays": 7})
-	resp, err := http.Post(ts.URL+"/api/uploads", "application/json", bytes.NewReader(body))
+	data := makeRecord(5000)
+	body := `{"version":"e2ee-v1","count":1,"expiryDays":7}`
+	resp, err := http.Post(ts.URL+"/api/uploads", "application/json", strings.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
 	}
-	var sess map[string]any
-	json.NewDecoder(resp.Body).Decode(&sess)
+	var out map[string]any
+	json.NewDecoder(resp.Body).Decode(&out)
 	resp.Body.Close()
-	uid := sess["uploadId"].(string)
-	chunkSize := int(sess["chunkSize"].(float64))
-	total := int(sess["totalParts"].(float64))
-
-	// upload parts
-	off := 0
-	for n := 1; n <= total; n++ {
-		end := off + chunkSize
-		if end > len(data) {
-			end = len(data)
-		}
-		chunk := data[off:end]
-		req, _ := http.NewRequest("PUT", fmt.Sprintf("%s/api/uploads/%s/parts/%d", ts.URL, uid, n), bytes.NewReader(chunk))
-		req.Header.Set("Content-Type", "application/octet-stream")
-		r, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		r.Body.Close()
-		if r.StatusCode != 204 {
-			t.Fatalf("part %d status %d", n, r.StatusCode)
-		}
-		off = end
+	s := sessFrom(t, out)
+	if code := putRecord(t, ts.URL, s, 1, data); code != 204 {
+		t.Fatalf("part status %d", code)
 	}
-	// complete
-	resp, err = http.Post(ts.URL+"/api/uploads/"+uid+"/complete", "application/json", nil)
-	if err != nil {
-		t.Fatal(err)
+	code, etag := completeRecord(t, ts.URL, s, []byte("encrypted-manifest-bytes"))
+	if code != 200 || etag == "" {
+		t.Fatalf("complete %d", code)
 	}
-	resp.Body.Close()
-	if resp.StatusCode != 200 {
-		t.Fatalf("complete %d", resp.StatusCode)
+	if etag != fmt.Sprintf(`"%x"`, sha256.Sum256(data)) {
+		t.Fatalf("etag %q", etag)
 	}
-
-	// download
-	r, err := http.Get(ts.URL + "/api/downloads/" + uid)
+	r, err := http.Get(ts.URL + "/api/downloads/" + s.id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,6 +188,40 @@ func TestRoundTrip(t *testing.T) {
 	got, _ := io.ReadAll(r.Body)
 	if !bytes.Equal(got, data) {
 		t.Fatal("checksum/content mismatch")
+	}
+	if _, err := srv.RunCleanup(); err != nil {
+		t.Fatal(err)
+	}
+	report, _ := json.Marshal(srv.tracker.Snapshot())
+	for _, field := range []string{"ReceiveNS", "SendNS", "UploadTimeouts"} {
+		if !bytes.Contains(report, []byte(`"`+field+`":`)) {
+			t.Errorf("missing %s", field)
+		}
+	}
+	for _, want := range []string{`"UploadWire":5000`, `"DownloadWire":5000`, `"VerifyNS":`, `"WriteNS":`, `"CleanupNS":`} {
+		if !bytes.Contains(report, []byte(want)) {
+			t.Errorf("missing %s", want)
+		}
+	}
+}
+
+func TestCancelledUploadCannotRejoinWithOldTicket(t *testing.T) {
+	srv, _ := newTestServerCaps(t, 1, 1)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	_, out := postUpload(t, ts, "cancel.bin")
+	s := sessFrom(t, out)
+	old := s.ticket
+	srv.q.Cancel(old)
+	record := makeRecord(64)
+	req := httptest.NewRequest("PUT", "/api/uploads/"+s.id+"/parts/1", bytes.NewReader(record))
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.Header.Set("X-Write-Token", s.token)
+	req.Header.Set("X-Upload-Ticket", old)
+	w := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(w, req)
+	if w.Code != 409 || srv.q.Counts().UploadActive != 0 || srv.st.StoredBytes(s.id) != 0 {
+		t.Fatalf("stale PUT: %d %+v", w.Code, srv.q.Counts())
 	}
 }
 
@@ -142,41 +260,9 @@ func TestDownloadRangeBytes(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 	data := bytes.Repeat([]byte("0123456789"), 250)
-	create, _ := json.Marshal(map[string]any{"name": "range.txt", "size": len(data), "mime": "text/plain", "expiryDays": 7})
-	resp, err := http.Post(ts.URL+"/api/uploads", "application/json", bytes.NewReader(create))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var session struct {
-		UploadID string `json:"uploadId"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&session); err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	for n, off := 1, 0; off < len(data); n, off = n+1, off+1024 {
-		end := off + 1024
-		if end > len(data) {
-			end = len(data)
-		}
-		req, _ := http.NewRequest("PUT", fmt.Sprintf("%s/api/uploads/%s/parts/%d", ts.URL, session.UploadID, n), bytes.NewReader(data[off:end]))
-		r, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		r.Body.Close()
-		if r.StatusCode != 204 {
-			t.Fatalf("part %d: %d", n, r.StatusCode)
-		}
-	}
-	resp, err = http.Post(ts.URL+"/api/uploads/"+session.UploadID+"/complete", "application/json", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != 200 {
-		t.Fatalf("complete: %d", resp.StatusCode)
-	}
+	_, out := postUpload(t, ts, "range.txt")
+	s := sessFrom(t, out)
+	uploadAndComplete(t, ts, s, data)
 	for _, tc := range []struct {
 		hdr          string
 		code         int
@@ -191,7 +277,7 @@ func TestDownloadRangeBytes(t *testing.T) {
 		{"bytes=abc-10", 416, nil, "bytes */2500"},
 		{"bytes=900-800", 416, nil, "bytes */2500"},
 	} {
-		req, _ := http.NewRequest("GET", ts.URL+"/api/downloads/"+session.UploadID, nil)
+		req, _ := http.NewRequest("GET", ts.URL+"/api/downloads/"+s.id, nil)
 		req.Header.Set("Range", tc.hdr)
 		r, err := http.DefaultClient.Do(req)
 		if err != nil {
@@ -208,31 +294,30 @@ func TestDownloadRangeBytes(t *testing.T) {
 	}
 }
 
-func TestShareLinkProxyHeaders(t *testing.T) {
+func TestCompleteReturnsNoServerURL(t *testing.T) {
 	for _, trust := range []bool{false, true} {
 		srv, _ := newTestServer(t)
 		srv.cfg.TrustProxy = trust
-		u, err := srv.st.CreateUploadWithID(srv.st.NewID(), "f.txt", 1, "text/plain", 7)
+		ts := httptest.NewServer(srv.Handler())
+		_, out := postUpload(t, ts, "f.txt")
+		s := sessFrom(t, out)
+		if code := putRecord(t, ts.URL, s, 1, makeRecord(64)); code != 204 {
+			t.Fatalf("put %d", code)
+		}
+		req, _ := http.NewRequest("POST", ts.URL+"/api/uploads/"+s.id+"/complete", strings.NewReader("manifest"))
+		req.Header.Set("X-Write-Token", s.token)
+		req.Header.Set("X-Upload-Ticket", s.ticket)
+		req.Header.Set("X-Forwarded-Proto", "https")
+		req.Header.Set("X-Forwarded-Host", "proxy.test")
+		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(srv.st.BlobDir(u.ID)+"/part-000001", []byte("a"), 0600); err != nil {
-			t.Fatal(err)
-		}
-		if err := srv.st.AddPart(u.ID, 1, 1, "", srv.st.BlobDir(u.ID)+"/part-000001"); err != nil {
-			t.Fatal(err)
-		}
-		req := httptest.NewRequest("POST", "http://transfer.test/api/uploads/"+u.ID+"/complete", nil)
-		req.Header.Set("X-Forwarded-Proto", "https")
-		req.Header.Set("X-Forwarded-Host", "proxy.test")
-		w := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(w, req)
-		want := "http://transfer.test/d/"
-		if trust {
-			want = "https://proxy.test/d/"
-		}
-		if w.Code != 200 || !strings.Contains(w.Body.String(), want) {
-			t.Fatalf("trust=%v: %d %s", trust, w.Code, w.Body.String())
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != 200 || strings.Contains(string(body), "downloadUrl") ||
+			strings.Contains(string(body), "proxy.test") || strings.Contains(string(body), "http") {
+			t.Fatalf("trust=%v: %d %s", trust, resp.StatusCode, body)
 		}
 	}
 }
@@ -241,9 +326,9 @@ func TestCrossOriginDeleteCannotDestroyUpload(t *testing.T) {
 	srv, _ := newTestServer(t)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
-	_, session := postUpload(t, ts, "cors.txt")
-	id := session["uploadId"].(string)
-	for _, path := range []string{"/api/uploads/" + id, "/api/queue/nonexistent"} {
+	_, out := postUpload(t, ts, "cors.txt")
+	s := sessFrom(t, out)
+	for _, path := range []string{"/api/uploads/" + s.id, "/api/queue/nonexistent"} {
 		preflight, _ := http.NewRequest(http.MethodOptions, ts.URL+path, nil)
 		preflight.Header.Set("Origin", "https://evil.example")
 		preflight.Header.Set("Access-Control-Request-Method", "DELETE")
@@ -252,12 +337,14 @@ func TestCrossOriginDeleteCannotDestroyUpload(t *testing.T) {
 			t.Fatal(err)
 		}
 		methods := resp.Header.Get("Access-Control-Allow-Methods")
+		acao := resp.Header.Get("Access-Control-Allow-Origin")
 		resp.Body.Close()
-		if strings.Contains(methods, "DELETE") || resp.StatusCode != http.StatusForbidden || resp.Header.Get("Access-Control-Allow-Origin") != "" {
-			t.Fatalf("preflight allowed DELETE: status=%d methods=%q origin=%q", resp.StatusCode, methods, resp.Header.Get("Access-Control-Allow-Origin"))
+		if strings.Contains(methods, "DELETE") || resp.StatusCode != http.StatusForbidden || acao != "" {
+			t.Fatalf("preflight allowed cross-origin: status=%d methods=%q origin=%q", resp.StatusCode, methods, acao)
 		}
 		request, _ := http.NewRequest(http.MethodDelete, ts.URL+path, nil)
 		request.Header.Set("Origin", "https://evil.example")
+		request.Header.Set("X-Write-Token", s.token)
 		resp, err = http.DefaultClient.Do(request)
 		if err != nil {
 			t.Fatal(err)
@@ -267,11 +354,12 @@ func TestCrossOriginDeleteCannotDestroyUpload(t *testing.T) {
 			t.Fatalf("cross-origin DELETE %s: %d", path, resp.StatusCode)
 		}
 	}
-	if _, err := srv.st.GetUpload(id); err != nil {
+	if _, err := srv.st.GetTransfer(s.id); err != nil {
 		t.Fatalf("upload deleted by cross-origin request: %v", err)
 	}
-	req, _ := http.NewRequest(http.MethodDelete, ts.URL+"/api/uploads/"+id, nil)
+	req, _ := http.NewRequest(http.MethodDelete, ts.URL+"/api/uploads/"+s.id, nil)
 	req.Header.Set("Origin", ts.URL)
+	req.Header.Set("X-Write-Token", s.token)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -301,6 +389,209 @@ func TestClientIPNormalizesMappedIPv4(t *testing.T) {
 	}
 }
 
+type gatedPartBody struct {
+	*bytes.Reader
+	started chan<- struct{}
+	release <-chan struct{}
+	once    sync.Once
+}
+
+func (b *gatedPartBody) Read(p []byte) (int, error) {
+	b.once.Do(func() {
+		close(b.started)
+		<-b.release
+	})
+	return b.Reader.Read(p)
+}
+
+// Hold the request at the first body read so the test controls publication order.
+func pausePart(t *testing.T, srv *Server, id, token, ticket, n string, data []byte) func() int {
+	t.Helper()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan struct{})
+	req := httptest.NewRequest("PUT", "/api/uploads/"+id+"/parts/"+n, &gatedPartBody{
+		Reader: bytes.NewReader(data), started: started, release: release,
+	})
+	req.Header.Set("X-Write-Token", token)
+	if ticket != "" {
+		req.Header.Set("X-Upload-Ticket", ticket)
+	}
+	req.ContentLength = int64(len(data))
+	w := httptest.NewRecorder()
+	go func() {
+		defer close(done)
+		srv.uploadPart(w, req, id, n)
+	}()
+	unblock := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(unblock)
+	select {
+	case <-started:
+	case <-done:
+		t.Fatalf("part %s rejected before read: %d %s", n, w.Code, w.Body)
+	case <-time.After(3 * time.Second):
+		t.Fatalf("part %s blocked before body read", n)
+	}
+	return func() int {
+		t.Helper()
+		unblock()
+		select {
+		case <-done:
+			return w.Code
+		case <-time.After(3 * time.Second):
+			t.Fatalf("part %s blocked after body read", n)
+			return 0
+		}
+	}
+}
+
+func TestPartsOfOneUploadCanReceiveConcurrently(t *testing.T) {
+	srv, _ := newTestServerCaps(t, 1, 1)
+	u, token, err := srv.st.CreateTransfer(3, 7, "off")
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := pausePart(t, srv, u.ID, token, "", "1", bytes.Repeat([]byte("a"), 1024))
+	second := pausePart(t, srv, u.ID, token, "", "2", bytes.Repeat([]byte("b"), 1024))
+	third := pausePart(t, srv, u.ID, token, "", "3", bytes.Repeat([]byte("c"), 1024))
+	if got := srv.q.Counts().UploadActive; got != 1 {
+		t.Fatalf("three parts occupied %d upload slots", got)
+	}
+	if res, err := srv.RunCleanup(); err != nil || res.Total() != 0 {
+		t.Fatalf("cleanup during reception: %+v, %v", res, err)
+	}
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest("PUT", "/", strings.NewReader(strings.Repeat("a", 1024)))
+	req.Header.Set("X-Write-Token", token)
+	srv.uploadPart(w, req, u.ID, "1")
+	if w.Code != 429 {
+		t.Errorf("expected backpressure on excess request, got %d", w.Code)
+	}
+	if third() != 204 || second() != 204 || first() != 204 {
+		t.Fatal("concurrent part failed")
+	}
+	if got := srv.st.StoredBytes(u.ID); got != 3072 {
+		t.Fatalf("received %d bytes", got)
+	}
+}
+
+func TestConcurrentPartPublication(t *testing.T) {
+	recordA := makeRecord(1024)
+	recordB := makeRecord(1024)
+	for i := range recordB {
+		recordB[i] ^= 0x55
+	}
+	changed := append([]byte(nil), recordA...)
+	changed[0] ^= 0xff
+	for _, tc := range []struct {
+		name, part string
+		body       []byte
+		want       int
+		wantBytes  int64
+		wantFiles  int
+	}{
+		{"other part", "2", recordB, 204, 2048, 2},
+		{"same replay", "1", recordA, 204, 1024, 1},
+		{"changed content", "1", changed, 409, 1024, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, _ := newTestServer(t)
+			u, token, err := srv.st.CreateTransfer(2, 7, "auto")
+			if err != nil {
+				t.Fatal(err)
+			}
+			late := pausePart(t, srv, u.ID, token, "", tc.part, tc.body)
+			first := pausePart(t, srv, u.ID, token, "", "1", recordA)
+			if got := first(); got != 204 {
+				t.Fatalf("first part: %d", got)
+			}
+			if got := late(); got != tc.want {
+				t.Fatalf("late part: %d, want %d", got, tc.want)
+			}
+			if got := srv.st.StoredBytes(u.ID); got != tc.wantBytes {
+				t.Fatalf("published %d bytes, want %d", got, tc.wantBytes)
+			}
+			files, err := os.ReadDir(srv.st.BlobDir(u.ID))
+			if err != nil || len(files) != tc.wantFiles {
+				t.Fatalf("unexpected files after publication: %v %v", files, err)
+			}
+		})
+	}
+}
+
+func TestStalledPartRechecksUpload(t *testing.T) {
+	for _, state := range []string{"complete", "deleted", "expired", "conflicting retry", "cancelled ticket"} {
+		t.Run(state, func(t *testing.T) {
+			srv, _ := newTestServerCaps(t, 1, 1)
+			u, token, err := srv.st.CreateTransfer(1, 7, "off")
+			if err != nil {
+				t.Fatal(err)
+			}
+			record := makeRecord(64)
+			changed := append([]byte(nil), record...)
+			changed[0] ^= 0xff
+			ticket := ""
+			if state == "cancelled ticket" {
+				qs, qerr := srv.q.AcquireUploadTicket(u.ID, srv.logicalTotal(u.Count), "")
+				if qerr != nil {
+					t.Fatal(qerr)
+				}
+				ticket = qs.TicketID
+			}
+			lateBody := record
+			if state == "conflicting retry" {
+				lateBody = changed
+			}
+			late := pausePart(t, srv, u.ID, token, ticket, "1", lateBody)
+			want := 409
+			switch state {
+			case "complete", "conflicting retry":
+				first := pausePart(t, srv, u.ID, token, ticket, "1", record)
+				if got := first(); got != 204 {
+					t.Fatalf("first part: %d", got)
+				}
+				if state == "complete" {
+					creq := httptest.NewRequest("POST", "/api/uploads/"+u.ID+"/complete", strings.NewReader("manifest"))
+					creq.Header.Set("X-Write-Token", token)
+					cw := httptest.NewRecorder()
+					srv.completeUpload(cw, creq, u.ID)
+					if cw.Code != 200 {
+						t.Fatalf("completion failed: %d %s", cw.Code, cw.Body)
+					}
+				}
+			case "deleted":
+				dreq := httptest.NewRequest("DELETE", "/api/uploads/"+u.ID, nil)
+				dreq.Header.Set("X-Write-Token", token)
+				dw := httptest.NewRecorder()
+				srv.deleteUpload(dw, dreq, u.ID)
+				want = 404
+			case "expired":
+				execFixture(t, srv, "UPDATE transfers SET expires_at=1 WHERE id=?", u.ID)
+				want = 410
+			case "cancelled ticket":
+				srv.q.CancelTransfer(u.ID)
+			}
+			if got := late(); got != want {
+				t.Errorf("late part: %d, want %d", got, want)
+			}
+			if state == "complete" || state == "conflicting retry" {
+				part, err := srv.st.GetPart(u.ID, 1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got, err := os.ReadFile(part.Path); err != nil || !bytes.Equal(got, record) {
+					t.Fatalf("published bytes changed: %v", err)
+				}
+			} else if got := srv.st.StoredBytes(u.ID); got != 0 {
+				t.Errorf("published %d bytes after invalidation", got)
+			}
+			if state != "conflicting retry" && srv.q.Counts().UploadActive != 0 {
+				t.Error("upload slot still active")
+			}
+		})
+	}
+}
+
 type deadlineRecorder struct {
 	*httptest.ResponseRecorder
 	readDeadline time.Time
@@ -309,6 +600,32 @@ type deadlineRecorder struct {
 func (w *deadlineRecorder) SetReadDeadline(deadline time.Time) error {
 	w.readDeadline = deadline
 	return nil
+}
+
+func TestIdlePartTimeoutCanRetry(t *testing.T) {
+	srv, _ := newTestServer(t)
+	srv.tracker = status.New()
+	u, token, err := srv.st.CreateTransfer(1, 7, "off")
+	if err != nil {
+		t.Fatal(err)
+	}
+	put := func(body io.Reader) *deadlineRecorder {
+		w := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+		req := httptest.NewRequest(http.MethodPut, "/", body)
+		req.Header.Set("X-Write-Token", token)
+		srv.uploadPart(w, req, u.ID, "1")
+		return w
+	}
+	w := put(io.MultiReader(strings.NewReader("x"), iotest.ErrReader(os.ErrDeadlineExceeded)))
+	if srv.tracker.Snapshot().Metrics.UploadTimeouts != 1 {
+		t.Fatal("missing timeout counter")
+	}
+	if w.Code != http.StatusRequestTimeout || time.Until(w.readDeadline) > 40*time.Second || time.Until(w.readDeadline) <= 0 {
+		t.Fatalf("status=%d remaining=%v", w.Code, time.Until(w.readDeadline))
+	}
+	if retry := put(bytes.NewReader(makeRecord(1024))); retry.Code != 204 {
+		t.Fatalf("retry: %d %s", retry.Code, retry.Body)
+	}
 }
 
 func TestPartUploadBoundsReadTime(t *testing.T) {
@@ -326,67 +643,37 @@ func TestCompleteRejectsCorruptPart(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 	_, out := postUpload(t, ts, "corrupt.txt")
-	id := out["uploadId"].(string)
-	req, _ := http.NewRequest("PUT", ts.URL+"/api/uploads/"+id+"/parts/1", strings.NewReader("0123456789"))
-	resp, err := http.DefaultClient.Do(req)
+	s := sessFrom(t, out)
+	record := makeRecord(64)
+	if code := putRecord(t, ts.URL, s, 1, record); code != 204 {
+		t.Fatalf("part status %d", code)
+	}
+	p, err := srv.st.GetPart(s.id, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp.Body.Close()
-	if resp.StatusCode != 204 {
-		t.Fatalf("part status %d", resp.StatusCode)
+	corrupt := append([]byte(nil), record...)
+	for i := range corrupt {
+		corrupt[i] ^= 0xaa
 	}
-	p, err := srv.st.GetPart(id, 1)
-	if err != nil {
+	if err := os.WriteFile(p.Path, corrupt, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(p.Path, []byte("ABCDEFGHIJ"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	resp, err = http.Post(ts.URL+"/api/uploads/"+id+"/complete", "application/json", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != 409 {
-		t.Fatalf("corrupt part accepted: %d", resp.StatusCode)
-	}
-}
-
-func TestPartChecksumMismatch(t *testing.T) {
-	srv, _ := newTestServer(t)
-	ts := httptest.NewServer(srv.Handler())
-	defer ts.Close()
-	_, out := postUpload(t, ts, "check.txt")
-	id := out["uploadId"].(string)
-	req, _ := http.NewRequest("PUT", ts.URL+"/api/uploads/"+id+"/parts/1", strings.NewReader("0123456789"))
-	req.Header.Set("X-Checksum", "sha256:"+strings.Repeat("0", 64))
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != 400 {
-		t.Fatalf("checksum mismatch: %d", resp.StatusCode)
-	}
-	parts, err := srv.st.ListParts(id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(parts) != 0 {
-		t.Fatal("bad part persisted")
+	code, _ := completeRecord(t, ts.URL, s, []byte("manifest"))
+	if code != 409 {
+		t.Fatalf("corrupt part accepted: %d", code)
 	}
 }
 
 func TestCreateUploadBodyLimit(t *testing.T) {
 	srv, _ := newTestServer(t)
-	req := httptest.NewRequest(http.MethodPost, "/api/uploads", strings.NewReader(`{"name":"`+strings.Repeat("a", 70<<10)+`","size":10,"expiryDays":7}`))
+	req := httptest.NewRequest(http.MethodPost, "/api/uploads", strings.NewReader(`{"version":"e2ee-v1","count":1,"expiryDays":7,"x":"`+strings.Repeat("a", 70<<10)+`"}`))
 	w := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(w, req)
 	if w.Code != 400 {
 		t.Fatalf("oversized create body status %d", w.Code)
 	}
-	list, err := srv.st.ListUploads()
+	list, err := srv.st.ListTransferSummaries(1, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -395,254 +682,19 @@ func TestCreateUploadBodyLimit(t *testing.T) {
 	}
 }
 
-func TestGzipUploadDownloadAndRanges(t *testing.T) {
-	srv, _ := newTestServer(t)
-	srv.cfg.CompressionMode = "auto"
-	ts := httptest.NewServer(srv.Handler())
-	defer ts.Close()
-	data := bytes.Repeat([]byte("hello compression 0123456789\n"), 100)
-	create, _ := json.Marshal(map[string]any{"name": "text.txt", "size": len(data), "mime": "text/plain", "expiryDays": 7})
-	resp, err := http.Post(ts.URL+"/api/uploads", "application/json", bytes.NewReader(create))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var session struct {
-		UploadID, Compression string
-		ChunkSize             int
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&session); err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if session.Compression != "gzip" {
-		t.Fatalf("offer %q", session.Compression)
-	}
-	for off, n := 0, 1; off < len(data); off, n = off+session.ChunkSize, n+1 {
-		end := off + session.ChunkSize
-		if end > len(data) {
-			end = len(data)
-		}
-		var encoded bytes.Buffer
-		gz := gzip.NewWriter(&encoded)
-		if _, err := gz.Write(data[off:end]); err != nil {
-			t.Fatal(err)
-		}
-		if err := gz.Close(); err != nil {
-			t.Fatal(err)
-		}
-		req, _ := http.NewRequest("PUT", fmt.Sprintf("%s/api/uploads/%s/parts/%d", ts.URL, session.UploadID, n), &encoded)
-		req.Header.Set("X-Part-Encoding", "gzip")
-		r, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		r.Body.Close()
-		if r.StatusCode != 204 {
-			t.Fatalf("part %d: %d", n, r.StatusCode)
-		}
-	}
-	resp, err = http.Post(ts.URL+"/api/uploads/"+session.UploadID+"/complete", "application/json", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != 200 {
-		t.Fatalf("complete %d", resp.StatusCode)
-	}
-	u, err := srv.st.GetUpload(session.UploadID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if u.Checksum != fmt.Sprintf("%x", sha256.Sum256(data)) {
-		t.Fatal("full checksum mismatch")
-	}
-	for _, tc := range []struct {
-		name, rangeHdr, accept string
-		want                   []byte
-		code                   int
-		enc                    string
-	}{
-		{"gzip", "", "gzip", data, 200, "gzip"},
-		{"raw", "", "identity", data, 200, ""},
-		{"range", "bytes=200-1599", "gzip", data[200:1600], 206, ""},
-		{"suffix", "bytes=-1024", "gzip", data[len(data)-1024:], 206, ""},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			req, _ := http.NewRequest("GET", ts.URL+"/api/downloads/"+session.UploadID, nil)
-			req.Header.Set("Accept-Encoding", tc.accept)
-			if tc.enc == "gzip" {
-				req.Header.Set("X-Transfer-Accept-Compressed", "gzip")
-			}
-			if tc.rangeHdr != "" {
-				req.Header.Set("Range", tc.rangeHdr)
-			}
-			r, err := http.DefaultClient.Do(req)
-			if err != nil {
-				t.Fatal(err)
-			}
-			got, err := io.ReadAll(r.Body)
-			r.Body.Close()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if r.StatusCode != tc.code || r.Header.Get("Content-Encoding") != tc.enc {
-				t.Fatalf("status %d encoding %q", r.StatusCode, r.Header.Get("Content-Encoding"))
-			}
-			if tc.enc == "gzip" {
-				if r.Header.Get("Accept-Ranges") != "" {
-					t.Fatal("gzip advertised ranges")
-				}
-				gz, err := gzip.NewReader(bytes.NewReader(got))
-				if err != nil {
-					t.Fatal(err)
-				}
-				got, err = io.ReadAll(gz)
-				gz.Close()
-				if err != nil {
-					t.Fatal(err)
-				}
-			}
-			if !bytes.Equal(got, tc.want) {
-				t.Fatalf("%s returned wrong bytes", tc.name)
-			}
-		})
-	}
-}
-
-func TestGzipValidationAndUniformity(t *testing.T) {
-	srv, _ := newTestServer(t)
-	srv.cfg.CompressionMode = "auto"
-	ts := httptest.NewServer(srv.Handler())
-	defer ts.Close()
-	_, out := postUpload(t, ts, "uniform.txt")
-	id := out["uploadId"].(string)
-	put := func(n int, body []byte, encoding string) int {
-		t.Helper()
-		req, _ := http.NewRequest("PUT", fmt.Sprintf("%s/api/uploads/%s/parts/%d", ts.URL, id, n), bytes.NewReader(body))
-		if encoding != "" {
-			req.Header.Set("X-Part-Encoding", encoding)
-		}
-		r, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		r.Body.Close()
-		return r.StatusCode
-	}
-	if got := put(1, []byte("not gzip"), "gzip"); got != 400 {
-		t.Fatalf("bad gzip: %d", got)
-	}
-	data := []byte("0123456789")
-	var encoded bytes.Buffer
-	gz := gzip.NewWriter(&encoded)
-	gz.Write(data)
-	gz.Close()
-	if got := put(1, encoded.Bytes(), "gzip"); got != 204 {
-		t.Fatalf("gzip part: %d", got)
-	}
-	if got := put(1, data, ""); got != 400 {
-		t.Fatalf("mixed raw part: %d", got)
-	}
-	if got := put(1, append(append([]byte{}, encoded.Bytes()...), []byte("trailing")...), "gzip"); got != 400 {
-		t.Fatalf("trailing bytes: %d", got)
-	}
-	if got := put(1, encoded.Bytes(), "gzip"); got != 204 {
-		t.Fatalf("idempotent gzip: %d", got)
-	}
-	var other bytes.Buffer
-	otherGzip := gzip.NewWriter(&other)
-	otherGzip.Write([]byte("ABCDEFGHIJ"))
-	otherGzip.Close()
-	if got := put(1, other.Bytes(), "gzip"); got != 409 {
-		t.Fatalf("different acknowledged part: %d", got)
-	}
-	status, err := http.Get(ts.URL + "/api/uploads/" + id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var st map[string]any
-	json.NewDecoder(status.Body).Decode(&st)
-	status.Body.Close()
-	if st["partEncoding"] != "gzip" {
-		t.Fatalf("status part encoding %v", st["partEncoding"])
-	}
-}
-
-func TestAcceptsGzip(t *testing.T) {
-	for _, tc := range []struct {
-		header string
-		want   bool
-	}{
-		{"gzip", true}, {"br, gzip;q=0.5", true}, {"gzip;q=0", false},
-		{"xgzip", false}, {"gzip;q=bad", false}, {"br", false},
-	} {
-		if got := acceptsGzip(tc.header); got != tc.want {
-			t.Fatalf("%q: got %v", tc.header, got)
-		}
-	}
-}
-
-func TestGzipBrowserDefaultIsRaw(t *testing.T) {
-	srv, _ := newTestServer(t)
-	srv.cfg.CompressionMode = "auto"
-	ts := httptest.NewServer(srv.Handler())
-	defer ts.Close()
-	_, out := postUpload(t, ts, "browser.txt")
-	id := out["uploadId"].(string)
-	var b bytes.Buffer
-	gz := gzip.NewWriter(&b)
-	gz.Write([]byte("0123456789"))
-	gz.Close()
-	req, _ := http.NewRequest("PUT", ts.URL+"/api/uploads/"+id+"/parts/1", &b)
-	req.Header.Set("X-Part-Encoding", "gzip")
-	r, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	r.Body.Close()
-	if r.StatusCode != 204 {
-		t.Fatalf("part %d", r.StatusCode)
-	}
-	r, err = http.Post(ts.URL+"/api/uploads/"+id+"/complete", "application/json", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	r.Body.Close()
-	req, _ = http.NewRequest("GET", ts.URL+"/api/downloads/"+id, nil)
-	req.Header.Set("Accept-Encoding", "gzip")
-	r, err = http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, _ := io.ReadAll(r.Body)
-	r.Body.Close()
-	if r.Header.Get("Content-Encoding") != "" || r.Header.Get("Accept-Ranges") != "bytes" || string(got) != "0123456789" {
-		t.Fatalf("browser response: %q %q %q", r.Header.Get("Content-Encoding"), r.Header.Get("Accept-Ranges"), got)
-	}
-}
-
 func TestInvalidRangeDoesNotTakeDownloadSlot(t *testing.T) {
 	srv, _ := newTestServerCaps(t, 1, 1)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 	_, out := postUpload(t, ts, "range-slot.txt")
-	id := out["uploadId"].(string)
-	req, _ := http.NewRequest("PUT", ts.URL+"/api/uploads/"+id+"/parts/1", strings.NewReader("0123456789"))
-	r, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	r.Body.Close()
-	r, err = http.Post(ts.URL+"/api/uploads/"+id+"/complete", "application/json", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	r.Body.Close()
+	s := sessFrom(t, out)
+	record := makeRecord(64)
+	uploadAndComplete(t, ts, s, record)
 	for i := 0; i < 5; i++ {
-		req, _ = http.NewRequest("GET", ts.URL+"/api/downloads/"+id, nil)
+		req, _ := http.NewRequest("GET", ts.URL+"/api/downloads/"+s.id, nil)
 		req.Header.Set("Range", "bytes=oops-1")
 		req.Header.Set("User-Agent", fmt.Sprintf("bad-%d", i))
-		r, err = http.DefaultClient.Do(req)
+		r, err := http.DefaultClient.Do(req)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -654,31 +706,16 @@ func TestInvalidRangeDoesNotTakeDownloadSlot(t *testing.T) {
 	if c := srv.q.Counts(); c.DownloadActive != 0 || c.DownloadWaiting != 0 {
 		t.Fatalf("invalid requests occupied queue: %+v", c)
 	}
-	req, _ = http.NewRequest("GET", ts.URL+"/api/downloads/"+id, nil)
+	req, _ := http.NewRequest("GET", ts.URL+"/api/downloads/"+s.id, nil)
 	req.Header.Set("User-Agent", "real-client")
-	r, err = http.DefaultClient.Do(req)
+	r, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
 	body, _ := io.ReadAll(r.Body)
 	r.Body.Close()
-	if r.StatusCode != 200 || string(body) != "0123456789" {
+	if r.StatusCode != 200 || !bytes.Equal(body, record) {
 		t.Fatalf("real download status=%d body=%q", r.StatusCode, body)
-	}
-}
-
-func TestSingleFileEnforcement(t *testing.T) {
-	srv, _ := newTestServer(t)
-	ts := httptest.NewServer(srv.Handler())
-	defer ts.Close()
-	body, _ := json.Marshal(map[string]any{"files": []map[string]any{{"name": "a", "size": 10, "mime": "t"}, {"name": "b", "size": 10, "mime": "t"}}, "expiryDays": 7})
-	resp, err := http.Post(ts.URL+"/api/uploads", "application/json", bytes.NewReader(body))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 400 {
-		t.Fatalf("expected 400 got %d", resp.StatusCode)
 	}
 }
 
@@ -688,7 +725,7 @@ func TestExpiryValidation(t *testing.T) {
 	defer ts.Close()
 
 	for _, days := range []int{1, 3, 7} {
-		body := fmt.Sprintf(`{"name":"f.bin","size":10,"mime":"text/plain","expiryDays":%d}`, days)
+		body := fmt.Sprintf(`{"version":"e2ee-v1","count":1,"expiryDays":%d}`, days)
 		resp, err := http.Post(ts.URL+"/api/uploads", "application/json", bytes.NewReader([]byte(body)))
 		if err != nil {
 			t.Fatal(err)
@@ -699,9 +736,6 @@ func TestExpiryValidation(t *testing.T) {
 		if resp.StatusCode != 201 {
 			t.Fatalf("days %d: status %d (%v)", days, resp.StatusCode, out)
 		}
-		if int(out["expiryDays"].(float64)) != days {
-			t.Fatalf("days %d: response expiryDays=%v", days, out["expiryDays"])
-		}
 		delta := int64(out["expiresAt"].(float64)) - time.Now().Unix()
 		want := int64(days * 24 * 3600)
 		if delta < want-60 || delta > want+1 {
@@ -710,11 +744,11 @@ func TestExpiryValidation(t *testing.T) {
 	}
 
 	bad := []string{
-		`{"name":"f.bin","size":10,"expiryDays":0}`,
-		`{"name":"f.bin","size":10,"expiryDays":2}`,
-		`{"name":"f.bin","size":10,"expiryDays":30}`,
-		`{"name":"f.bin","size":10,"expiryDays":"abc"}`,
-		`{"name":"f.bin","size":10}`,
+		`{"version":"e2ee-v1","count":1,"expiryDays":0}`,
+		`{"version":"e2ee-v1","count":1,"expiryDays":2}`,
+		`{"version":"e2ee-v1","count":1,"expiryDays":30}`,
+		`{"version":"e2ee-v1","count":1,"expiryDays":"abc"}`,
+		`{"version":"e2ee-v1","count":1}`,
 	}
 	for _, body := range bad {
 		resp, err := http.Post(ts.URL+"/api/uploads", "application/json", bytes.NewReader([]byte(body)))
@@ -824,7 +858,7 @@ func TestUploadQueueFull503(t *testing.T) {
 		}
 	}
 	resp, err := http.Post(ts.URL+"/api/uploads", "application/json",
-		strings.NewReader(`{"name":"overflow.bin","size":10,"expiryDays":7}`))
+		strings.NewReader(`{"version":"e2ee-v1","count":1,"expiryDays":7}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -837,6 +871,21 @@ func TestUploadQueueFull503(t *testing.T) {
 	}
 }
 
+type heldResponse struct {
+	*httptest.ResponseRecorder
+	entered, resume chan struct{}
+}
+
+func (h *heldResponse) Write(p []byte) (int, error) {
+	select {
+	case <-h.entered:
+	default:
+		close(h.entered)
+		<-h.resume
+	}
+	return h.ResponseRecorder.Write(p)
+}
+
 func TestDownloadQueueWaits(t *testing.T) {
 	srv, _ := newTestServerCaps(t, 1, 1)
 	ts := httptest.NewServer(srv.Handler())
@@ -846,32 +895,23 @@ func TestDownloadQueueWaits(t *testing.T) {
 	if code != 201 {
 		t.Fatalf("create: %d", code)
 	}
-	uid := out["uploadId"].(string)
-	req, _ := http.NewRequest("PUT", ts.URL+"/api/uploads/"+uid+"/parts/1", bytes.NewReader([]byte("helloworld")))
-	req.Header.Set("Content-Type", "application/octet-stream")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	resp, err = http.Post(ts.URL+"/api/uploads/"+uid+"/complete", "application/json", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
+	s := sessFrom(t, out)
+	record := bytes.Repeat([]byte("helloworld0123456789"), 4)
+	uploadAndComplete(t, ts, s, record)
+	url := ts.URL + "/api/downloads/" + s.id
 
-	req1, _ := http.NewRequest("GET", ts.URL+"/api/downloads/"+uid, nil)
-	req1.Header.Set("User-Agent", "client-one")
-	req1.Header.Set("Range", "bytes=0-1")
+	req1, _ := http.NewRequest("POST", url+"/queue", nil)
 	resp1, err := http.DefaultClient.Do(req1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	io.Copy(io.Discard, resp1.Body)
+	var a struct{ TicketID string }
+	if err := json.NewDecoder(resp1.Body).Decode(&a); err != nil {
+		t.Fatal(err)
+	}
 	resp1.Body.Close()
 
-	req2, _ := http.NewRequest("GET", ts.URL+"/api/downloads/"+uid, nil)
-	req2.Header.Set("User-Agent", "client-two")
+	req2, _ := http.NewRequest("GET", url, nil)
 	resp2, err := http.DefaultClient.Do(req2)
 	if err != nil {
 		t.Fatal(err)
@@ -881,6 +921,44 @@ func TestDownloadQueueWaits(t *testing.T) {
 	resp2.Body.Close()
 	if resp2.StatusCode != 202 || q["state"] != "waiting" || int(q["position"].(float64)) != 2 {
 		t.Fatalf("second download: status=%d queue=%+v", resp2.StatusCode, q)
+	}
+	if !srv.q.Cancel(q["ticketId"].(string)) || srv.q.Counts().DownloadActive != 1 {
+		t.Fatal("cancel B affected A")
+	}
+	req, _ := http.NewRequest("GET", url+"?ticket="+a.TicketID, nil)
+	req.Header.Set("Range", "bytes=5-")
+	req.Header.Set("If-Range", fmt.Sprintf(`"%x"`, sha256.Sum256(record)))
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	body, _ := io.ReadAll(res.Body)
+	if res.StatusCode != 206 || !bytes.Equal(body, record[5:]) || srv.q.Counts().DownloadActive != 0 {
+		t.Fatalf("resume %d %q %+v", res.StatusCode, body, srv.q.Counts())
+	}
+	// Block a real handler inside Write. Both direct clients use the same
+	// address, user agent and file, with no pre-reservation.
+	h := srv.Handler()
+	first := &heldResponse{httptest.NewRecorder(), make(chan struct{}), make(chan struct{})}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.ServeHTTP(first, httptest.NewRequest("GET", url, nil))
+	}()
+	defer func() { close(first.resume); <-done }()
+	select {
+	case <-first.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("first download never started")
+	}
+	for i := 0; i < 2; i++ {
+		second := httptest.NewRecorder()
+		h.ServeHTTP(second, httptest.NewRequest("GET", url, nil))
+		var wait struct{ TicketID string }
+		if second.Code != 202 || json.Unmarshal(second.Body.Bytes(), &wait) != nil || !srv.q.Cancel(wait.TicketID) {
+			t.Fatalf("concurrent GET %d: %d %s", i, second.Code, second.Body)
+		}
 	}
 }
 
@@ -893,22 +971,11 @@ func TestFullDownloadReleasesSlot(t *testing.T) {
 	if code != 201 {
 		t.Fatalf("create: %d", code)
 	}
-	uid := out["uploadId"].(string)
-	data := []byte("helloworld")
-	req, _ := http.NewRequest("PUT", ts.URL+"/api/uploads/"+uid+"/parts/1", bytes.NewReader(data))
-	req.Header.Set("Content-Type", "application/octet-stream")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	resp, err = http.Post(ts.URL+"/api/uploads/"+uid+"/complete", "application/json", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
+	s := sessFrom(t, out)
+	data := bytes.Repeat([]byte("0123456789"), 4)
+	uploadAndComplete(t, ts, s, data)
 
-	req1, _ := http.NewRequest("GET", ts.URL+"/api/downloads/"+uid, nil)
+	req1, _ := http.NewRequest("GET", ts.URL+"/api/downloads/"+s.id, nil)
 	req1.Header.Set("User-Agent", "client-one")
 	resp1, err := http.DefaultClient.Do(req1)
 	if err != nil {
@@ -919,9 +986,15 @@ func TestFullDownloadReleasesSlot(t *testing.T) {
 	if resp1.StatusCode != 200 || !bytes.Equal(body1, data) {
 		t.Fatalf("first download: status=%d body=%q", resp1.StatusCode, body1)
 	}
+	etag := fmt.Sprintf(`"%x"`, sha256.Sum256(data))
+	if resp1.Header.Get("ETag") != etag {
+		t.Error("missing strong identity validator")
+	}
 
-	req2, _ := http.NewRequest("GET", ts.URL+"/api/downloads/"+uid, nil)
+	req2, _ := http.NewRequest("GET", ts.URL+"/api/downloads/"+s.id, nil)
 	req2.Header.Set("User-Agent", "client-two")
+	req2.Header.Set("Range", "bytes=5-")
+	req2.Header.Set("If-Range", `"old"`)
 	resp2, err := http.DefaultClient.Do(req2)
 	if err != nil {
 		t.Fatal(err)
@@ -930,6 +1003,38 @@ func TestFullDownloadReleasesSlot(t *testing.T) {
 	resp2.Body.Close()
 	if resp2.StatusCode != 200 || !bytes.Equal(body2, data) {
 		t.Fatalf("second download should be active immediately: status=%d body=%q", resp2.StatusCode, body2)
+	}
+	execFixture(t, srv, "UPDATE transfers SET download_limit=3 WHERE id=?", s.id)
+	get := func(token, offset string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("GET", "/api/downloads/"+s.id, nil)
+		req.Header.Set("X-Download-Resume", token)
+		if offset != "" {
+			req.Header.Set("X-Transfer-Retry", "1")
+			req.Header.Set("Range", "bytes="+offset+"-")
+			req.Header.Set("If-Range", etag)
+		}
+		w := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(w, req)
+		return w
+	}
+	original := get("new", "")
+	token := original.Header().Get("X-Download-Resume")
+	if original.Code != 200 || token == "" {
+		t.Fatal("no resume token")
+	}
+	if get("forged", "4").Code == 206 {
+		t.Fatal("invalid resume bypassed quota")
+	}
+	resumed := get(token, "5")
+	if resumed.Code != 206 || !bytes.Equal(resumed.Body.Bytes(), data[5:]) {
+		t.Fatalf("valid continuation: %d", resumed.Code)
+	}
+	if get(token, "6").Code == 206 || get("new", "").Code != 429 {
+		t.Fatal("replay bypassed quota")
+	}
+	u, err := srv.st.GetTransfer(s.id)
+	if err != nil || u.DownloadCount != 3 {
+		t.Fatal("incorrect quota accounting")
 	}
 }
 
@@ -942,30 +1047,23 @@ func TestFailedDownloadDoesNotReportDoneOnDashboard(t *testing.T) {
 	if code != 201 {
 		t.Fatalf("create: %d", code)
 	}
-	uid := out["uploadId"].(string)
-	req, _ := http.NewRequest("PUT", ts.URL+"/api/uploads/"+uid+"/parts/1", bytes.NewReader([]byte("helloworld")))
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	resp, err = http.Post(ts.URL+"/api/uploads/"+uid+"/complete", "application/json", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	parts, err := srv.st.ListParts(uid)
+	s := sessFrom(t, out)
+	uploadAndComplete(t, ts, s, makeRecord(64))
+	parts, err := srv.st.ListParts(s.id)
 	if err != nil || len(parts) != 1 {
 		t.Fatalf("parts: %v %v", parts, err)
 	}
 	if err := os.Remove(parts[0].Path); err != nil {
 		t.Fatal(err)
 	}
-	resp, err = http.Get(ts.URL + "/api/downloads/" + uid)
+	resp, err := http.Get(ts.URL + "/api/downloads/" + s.id)
 	if err != nil {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
+	if resp.StatusCode < 400 {
+		t.Fatalf("missing blob download status: %d", resp.StatusCode)
+	}
 	snap := srv.tracker.Snapshot()
 	for _, line := range snap.LogLines {
 		if line == "download done" {
@@ -993,19 +1091,6 @@ func TestQueueTicketExpired(t *testing.T) {
 	}
 }
 
-func postUpload(t *testing.T, ts *httptest.Server, name string) (int, map[string]any) {
-	t.Helper()
-	body := fmt.Sprintf(`{"name":%q,"size":10,"mime":"text/plain","expiryDays":7}`, name)
-	resp, err := http.Post(ts.URL+"/api/uploads", "application/json", strings.NewReader(body))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	var out map[string]any
-	json.NewDecoder(resp.Body).Decode(&out)
-	return resp.StatusCode, out
-}
-
 func TestInvalidLink404(t *testing.T) {
 	srv, _ := newTestServer(t)
 	ts := httptest.NewServer(srv.Handler())
@@ -1024,34 +1109,13 @@ func TestResumeIdempotent(t *testing.T) {
 	srv, _ := newTestServer(t)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
-	data := bytes.Repeat([]byte("b"), 3000)
-	body, _ := json.Marshal(map[string]any{"name": "r.bin", "size": len(data), "mime": "application/octet-stream", "expiryDays": 7})
-	resp, err := http.Post(ts.URL+"/api/uploads", "application/json", bytes.NewReader(body))
-	if err != nil {
-		t.Fatal(err)
+	_, out := postUpload(t, ts, "r.bin")
+	s := sessFrom(t, out)
+	record := makeRecord(3000)
+	if code := putRecord(t, ts.URL, s, 1, record); code != 204 {
+		t.Fatalf("first put: %d", code)
 	}
-	var sess map[string]any
-	json.NewDecoder(resp.Body).Decode(&sess)
-	resp.Body.Close()
-	uid := sess["uploadId"].(string)
-	chunkSize := int(sess["chunkSize"].(float64))
-	// upload part1 twice
-	chunk := data[:chunkSize]
-	req, _ := http.NewRequest("PUT", ts.URL+"/api/uploads/"+uid+"/parts/1", bytes.NewReader(chunk))
-	req.Header.Set("Content-Type", "application/octet-stream")
-	r1, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	r1.Body.Close()
-	req2, _ := http.NewRequest("PUT", ts.URL+"/api/uploads/"+uid+"/parts/1", bytes.NewReader(chunk))
-	req2.Header.Set("Content-Type", "application/octet-stream")
-	r2, err2 := http.DefaultClient.Do(req2)
-	if err2 != nil {
-		t.Fatal(err2)
-	}
-	r2.Body.Close()
-	if r2.StatusCode != 204 {
-		t.Fatalf("idempotent reupload status %d", r2.StatusCode)
+	if code := putRecord(t, ts.URL, s, 1, record); code != 204 {
+		t.Fatalf("idempotent reupload status %d", code)
 	}
 }

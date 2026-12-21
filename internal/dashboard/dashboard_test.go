@@ -13,6 +13,28 @@ import (
 	"transfer/internal/status"
 )
 
+func TestRenderEncryptedDashboard(t *testing.T) {
+	snap := status.Snapshot{
+		CompressionMode: "force",
+		Stored: status.CompressionStats{
+			GzipParts: 1, OriginalBytes: 10, StoredBytes: 30,
+		},
+	}
+	got := Render(snap, false)
+	for _, want := range []string{"e2ee-v1", "policy=force", "compression ratio shown on sender only"} {
+		if !strings.Contains(got, want) {
+			t.Fatal(got)
+		}
+	}
+	// The server only sees ciphertext: it must not claim compression savings,
+	// original bytes, or raw/gzip part counts that it cannot observe.
+	for _, bad := range []string{"saved=", "raw=", "gzip=", "original=", "stored=", "NaN"} {
+		if strings.Contains(got, bad) {
+			t.Fatalf("dashboard contains unobservable metric %q:\n%s", bad, got)
+		}
+	}
+}
+
 func TestSnapshotAndSocketCleanup(t *testing.T) {
 	dir := t.TempDir()
 	tracker := status.New()
@@ -32,6 +54,9 @@ func TestSnapshotAndSocketCleanup(t *testing.T) {
 	}
 	if !s.ServerRunning || s.UploadActive != 1 || s.DownloadWaiting != 3 || s.UploadName != "hello.txt" {
 		t.Fatalf("snapshot = %+v", s)
+	}
+	if s.Goroutines < 1 || s.HeapBytes == 0 || !strings.Contains(Render(s, false), "SQLite/WAL") {
+		t.Fatal("missing runtime diagnostics")
 	}
 	if info, err := os.Stat(SocketPath(dir)); err != nil || info.Mode().Perm() != 0600 {
 		t.Fatalf("socket permissions: %v %v", info, err)

@@ -1,4 +1,6 @@
 .git
+.superpowers
+.opencode
 data
 data-*
 tests

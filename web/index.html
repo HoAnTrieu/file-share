@@ -27,6 +27,7 @@
     <input type="color" id="customAccent" value="#39ff14" title="custom" aria-label="Custom accent color" />
   </div>
   <div class="lane-status" id="laneStatus">UPLOAD: ... | DOWNLOAD: ...</div>
+  <div class="panel" id="capabilityWarning" role="alert" style="display:none; border-color:var(--danger); white-space:pre-line"></div>
 
   <h1 class="glitch" data-text="SEND ONE FILE FAST.">SEND ONE FILE FAST.</h1>
   <div class="sub">No sign-up. Up to 10 GB. Link expires in 7 days. Possession = access.</div>
@@ -53,9 +54,19 @@
         <div class="meta" id="fileMeta">-</div>
         <div class="bar" aria-hidden="true"><span id="fileBar" style="width:0%"></span></div>
       </div>
-      <div class="muted" id="filePct" role="status" aria-live="polite">0%</div>
     </div>
-    <div class="muted" id="speedLine" style="margin-top:8px">-</div>
+    <div class="file-status" role="status">
+      <span id="speedLine">-</span>
+      <span id="filePct">0%</span>
+    </div>
+    <div class="muted" id="compressionLine" style="margin-top:4px">-</div>
+    <div id="digestPanel" hidden>
+      <div class="row">
+        <span class="muted">FILE SHA-256</span>
+        <button type="button" class="btn secondary" id="copyDigest">[ COPY SHA-256 ]</button>
+      </div>
+      <code id="digestValue"></code>
+    </div>
   </div>
 
   <div class="queued" id="queuePanel" style="display:none" aria-live="polite">
@@ -82,6 +93,7 @@
       <button class="btn" id="copyBtn">[ COPY LINK ]</button>
     </div>
     <div class="muted center" id="shareMeta" style="margin-top:8px">-</div>
+    <div class="muted center" id="shareWarning" style="margin-top:8px; color:var(--danger)">SECRET LINK AND QR: ANYONE WHO HAS THE FULL LINK OR QR CAN DOWNLOAD AND DECRYPT THIS FILE. KEEP IT PRIVATE.</div>
     <div class="row" style="margin-top:12px; justify-content:center">
       <button class="btn secondary" id="resetBtn">[ UPLOAD MORE ]</button>
     </div>
@@ -95,6 +107,8 @@
 <script src="/assets/theme.js"></script>
 <script src="/assets/audio.js"></script>
 <script src="/assets/queue.js"></script>
+<script src="/assets/rc5.js"></script>
+<script src="/assets/rc5_resume.js"></script>
 <script src="/assets/app.js"></script>
 </body>
 </html>

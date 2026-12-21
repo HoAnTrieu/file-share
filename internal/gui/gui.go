@@ -575,7 +575,7 @@ func Run(tracker *status.Tracker, actions Actions, shutdown func()) {
 					}()
 					res, err := actions.Cleanup()
 					if err != nil {
-						tracker.Log("cleanup error: " + err.Error())
+						// RunCleanup already recorded a sanitized failure.
 						return
 					}
 					if res.Total() == 0 {

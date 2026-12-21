@@ -58,19 +58,22 @@ type Status struct {
 }
 
 type ticket struct {
-	id           string
-	lane         Lane
-	key          string
-	transferID   string
-	state        State
-	lastSeen     time.Time
-	startedAt    time.Time
-	lastActivity time.Time
-	total        int64
-	done         int64
-	speed        float64
-	lastDone     int64
-	lastSample   time.Time
+	id            string
+	lane          Lane
+	key           string
+	transferID    string
+	state         State
+	lastSeen      time.Time
+	awaitingClaim bool
+	createdAt     time.Time
+	startedAt     time.Time
+	lastActivity  time.Time
+	inFlight      int
+	total         int64
+	done          int64
+	speed         float64
+	lastDone      int64
+	lastSample    time.Time
 }
 
 type lane struct {
@@ -89,6 +92,7 @@ type Manager struct {
 	down *lane
 	byID map[string]*ticket
 	log  func(string)
+	wait time.Duration
 }
 
 func New(maxUploads, maxDownloads int, log func(string)) *Manager {
@@ -137,10 +141,15 @@ func (m *Manager) newTicket(l *lane, key, transferID string, total int64, now ti
 		transferID:   transferID,
 		state:        state,
 		lastSeen:     now,
+		createdAt:    now,
 		startedAt:    now,
 		lastActivity: now,
 		total:        total,
 		lastSample:   now,
+	}
+	if l.lane == LaneDownload {
+		t.key = t.id
+		key = t.id
 	}
 	m.byID[t.id] = t
 	l.byKey[key] = t
@@ -195,7 +204,11 @@ func (m *Manager) tickLocked(now time.Time) {
 			if t == nil {
 				continue
 			}
-			if now.Sub(t.lastActivity) > lease {
+			expired := now.Sub(t.lastActivity) > lease
+			if t.awaitingClaim {
+				expired = now.Sub(t.lastSeen) > PollTimeout
+			}
+			if expired && !(t.lane == LaneDownload && t.inFlight > 0) {
 				m.removeTicketLocked(l, t)
 				if m.log != nil {
 					m.log(fmt.Sprintf("%s slot freed (timeout)", l.lane))
@@ -208,8 +221,10 @@ func (m *Manager) tickLocked(now time.Time) {
 			l.waiting = l.waiting[1:]
 			t.state = StateActive
 			t.startedAt = now
+			m.wait += now.Sub(t.createdAt)
 			t.lastActivity = now
-			t.lastSeen = now
+			// Promotion is not a heartbeat. Keep the last actual poll deadline.
+			t.awaitingClaim = true
 			t.lastSample = now
 			l.active[t.key] = t
 			l.order = append(l.order, t.key)
@@ -278,14 +293,24 @@ func (m *Manager) sample(t *ticket, now time.Time, done int64) {
 }
 
 func (m *Manager) AcquireUpload(key string, total int64) (Status, error) {
+	return m.AcquireUploadTicket(key, total, "")
+}
+
+func (m *Manager) AcquireUploadTicket(key string, total int64, expected string) (Status, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := m.now()
 	m.tickLocked(now)
 	l := m.up
+	if expected != "" && (l.byKey[key] == nil || l.byKey[key].id != expected) {
+		return Status{}, ErrNotFound
+	}
 	if t := l.byKey[key]; t != nil {
 		if t.state == StateWaiting {
 			t.lastSeen = now
+		} else if t.awaitingClaim {
+			t.awaitingClaim = false
+			t.lastActivity = now
 		}
 		return m.statusLocked(l, t), nil
 	}
@@ -304,6 +329,8 @@ func (m *Manager) AcquireUpload(key string, total int64) (Status, error) {
 	return m.statusLocked(l, t), nil
 }
 
+// Only an explicit ticket can rejoin a reservation. A native Range retry
+// after the previous response ended gets a fresh place in FIFO order.
 func (m *Manager) AcquireDownload(key, transferID string, total int64) (Status, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -311,6 +338,9 @@ func (m *Manager) AcquireDownload(key, transferID string, total int64) (Status, 
 	m.tickLocked(now)
 	l := m.down
 	if t := l.byKey[key]; t != nil {
+		if t.transferID != transferID || t.inFlight != 0 {
+			return Status{}, ErrNotFound
+		}
 		t.lastActivity = now
 		if t.state == StateWaiting {
 			t.lastSeen = now
@@ -332,6 +362,24 @@ func (m *Manager) AcquireDownload(key, transferID string, total int64) (Status, 
 	return m.statusLocked(l, t), nil
 }
 
+func (m *Manager) WaitTime() time.Duration {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.wait
+}
+
+func (m *Manager) BeginDownload(id string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	t := m.down.active[id]
+	if t == nil || t.inFlight != 0 {
+		return false
+	}
+	t.inFlight = 1
+	t.awaitingClaim = false
+	return true
+}
+
 func (m *Manager) Status(ticketID string) (Status, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -344,6 +392,9 @@ func (m *Manager) Status(ticketID string) (Status, error) {
 	l := m.lane(t.lane)
 	if t.state == StateWaiting {
 		t.lastSeen = now
+	} else if t.awaitingClaim {
+		t.awaitingClaim = false
+		t.lastActivity = now
 	}
 	return m.statusLocked(l, t), nil
 }
@@ -353,7 +404,7 @@ func (m *Manager) Cancel(ticketID string) bool {
 	defer m.mu.Unlock()
 	m.tickLocked(m.now())
 	t := m.byID[ticketID]
-	if t == nil {
+	if t == nil || t.lane == LaneDownload && t.inFlight > 0 {
 		return false
 	}
 	m.removeTicketLocked(m.lane(t.lane), t)
@@ -382,13 +433,34 @@ func (m *Manager) ReleaseDownload(key string) {
 	m.tickLocked(m.now())
 }
 
-func (m *Manager) TouchUpload(key string) {
+// BeginPart bounds concurrent body readers per upload to the browser's three
+// workers. A late return must release its original ticket, even after a retry.
+func (m *Manager) BeginPart(ticketID string) (release func()) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	now := m.now()
-	if t := m.up.active[key]; t != nil {
-		t.lastActivity = now
+	t := m.byID[ticketID]
+	if t == nil || t.lane != LaneUpload || t.state != StateActive || t.inFlight >= 3 {
+		return nil
 	}
+	t.inFlight++
+	t.awaitingClaim = false
+	t.lastActivity = m.now()
+	return func() {
+		m.mu.Lock()
+		t.inFlight--
+		m.mu.Unlock()
+	}
+}
+
+func (m *Manager) TouchUpload(ticketID string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	t := m.byID[ticketID]
+	if t == nil || t.lane != LaneUpload || t.state != StateActive {
+		return false
+	}
+	t.lastActivity = m.now()
+	return true
 }
 
 func (m *Manager) UpdateUpload(key string, done int64) {
@@ -398,15 +470,6 @@ func (m *Manager) UpdateUpload(key string, done int64) {
 	if t := m.up.active[key]; t != nil {
 		t.lastActivity = now
 		m.sample(t, now, done)
-	}
-}
-
-func (m *Manager) TouchDownload(key string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	now := m.now()
-	if t := m.down.active[key]; t != nil {
-		t.lastActivity = now
 	}
 }
 

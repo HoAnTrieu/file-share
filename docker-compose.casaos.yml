@@ -1,27 +1,33 @@
-# CasaOS: published amd64 release-candidate image. See DEPLOY.md before
-# exposing it publicly; for arm64 build locally until an arm64 image exists.
+# Linux/amd64 release candidate. Keep the existing rc.5 data mount on upgrade.
+# First rc.5 installation: use a fresh directory. See DEPLOY.md.
 services:
   transfer:
-    image: hoantrieu/file-transfer-exe:2.0.0-rc.1
-    container_name: transfer
+    image: hoantrieu/file-transfer-exe:2.0.0-rc.5.2
+    container_name: transfer-rc5
     restart: unless-stopped
     read_only: true
     user: "65532:65532"
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
     mem_limit: 256m
+    memswap_limit: 256m
     pids_limit: 256
     ports:
-      - "18080:18080" # LAN access; bind 127.0.0.1:18080:18080 for a host proxy
+      - "18080:18080" # requires HTTPS reverse proxy/tunnel; bind 127.0.0.1:18080:18080 for a host proxy
+      # Optional: replace with your private host IP, match LAN_HTTPS_URL and uncomment.
+      # - "192.168.1.61:18443:18443"
     volumes:
-      - /DATA/AppData/transfer-exe/data:/data
+      - /DATA/AppData/transfer-exe-rc5/data:/data
     environment:
-      ADMIN_TOKEN: "" # set a strong private token to protect admin and deletion APIs
-      PUBLIC_URL: "" # e.g. https://files.example.com when behind a proxy
+      ADMIN_TOKEN: "" # empty disables admin listing/deletion (403); set a strong private token to enable
+      PUBLIC_URL: "" # HTTPS base URL, e.g. https://files.example.com behind a proxy/tunnel
+      LAN_HTTPS_URL: "" # e.g. https://192.168.1.61:18443; trust ca.crt first (DEPLOY.md)
       TRUST_PROXY: "0" # set to 1 ONLY when access is limited to your trusted proxy
       MAX_UPLOADS: "1"
       MAX_DOWNLOADS: "1"
-      COMPRESS: "off" # back up data before opting in to auto
+      COMPRESS: "auto" # off, auto or force; fixed per upload at creation
       HEALTHCHECK_URL: http://127.0.0.1:18080/api/healthz
     healthcheck:
       test: ["CMD", "/transfer", "-healthcheck"]

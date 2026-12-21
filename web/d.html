@@ -20,6 +20,13 @@
   <h1 class="glitch" data-text="DOWNLOAD FILE.">DOWNLOAD FILE.</h1>
   <div class="panel" id="infoPanel">
     <div class="muted" id="statusLine" role="status" aria-live="polite">Loading...</div>
+    <div id="digestPanel" hidden>
+      <div class="row">
+        <span class="muted" id="digestStatus" role="status">EXPECTED SHA-256</span>
+        <button type="button" class="btn secondary" id="copyDigest">[ COPY SHA-256 ]</button>
+      </div>
+      <code id="digestValue"></code>
+    </div>
   </div>
   <div class="accent-bar" id="accentRow" role="group" aria-label="Accent color">
     <span class="muted">ACCENT:</span>
@@ -59,6 +66,7 @@
 <script src="/assets/theme.js"></script>
 <script src="/assets/audio.js"></script>
 <script src="/assets/queue.js"></script>
+<script src="/assets/rc5.js"></script>
 <script src="/assets/app_download.js"></script>
 </body>
 </html>
