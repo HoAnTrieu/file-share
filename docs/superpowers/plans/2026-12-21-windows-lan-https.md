@@ -228,5 +228,5 @@
 - Windows Go 1.27.4 build: `GOOS=windows GOARCH=amd64 CGO_ENABLED=0`, build info reports rc.5.2 through the executable health response.
 - `python -B tests/rc5_lan_https_windows.py dist/TRANSFER-EXE-2.0.0-rc.5.2-win64.exe`: passed Chromium E2EE upload/download, wrong Host/Origin and CA checks; 1,048,613 bytes, digest recorded in test output.
 - Go full and race suites, vet, crypto/upload/download suites, and Docker release checks: passed.
-- Windows artifact: `dist/TRANSFER-EXE-2.0.0-rc.5.2-win64.exe`, 23,598,080 bytes, SHA-256 `4E76713D5C0DEAC6669DD4034BB3F6A061347F18D3DCEA3DB69AF8E82691F504`. It is in ignored `dist/`, intentionally not committed.
+- Windows artifact: `dist/TRANSFER-EXE-2.0.0-rc.5.2-win64.exe`, 23,598,080 bytes, SHA-256 `6A5950C4FACC7460602FB1241389DA496BDCC459FA677CA0531307508D18295E`. It is in ignored `dist/`, intentionally not committed.
 - This validates loopback-hosted HTTPS using the Windows private IP and pinned server SPKI, not physical LAN access, Windows root-store installation, or Firewall behavior.
