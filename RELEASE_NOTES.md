@@ -1,4 +1,13 @@
-# TRANSFER.EXE 2.0.0-rc.5.1 (release candidate)
+# TRANSFER.EXE 2.0.0-rc.5.2 (local candidate)
+
+Docker builds support direct HTTPS over a private IPv4 address. `LAN_HTTPS_URL`
+is empty by default. Enable the matching private port binding and verify the
+public CA on each device as described in [DEPLOY.md](DEPLOY.md#direct-lan-https).
+The HTTPS port shares storage and queues with the tunnel. Links and QR codes
+use the browser origin. Keep the rc.5 volume, including the private CA key,
+protected. This candidate has not been published.
+
+## Changes in rc.5.1
 
 For testing on Linux/amd64. From rc.5.0, keep the existing rc.5 data mount.
 The previous CasaOS 10 GiB runs stopped during upload. Repeat that test on a
@@ -49,13 +58,13 @@ stable connection before relying on large transfers.
   paginated (`limit` default 100, cap 200; non-negative `offset`) and returns only
   server-observable metadata. The uploader can still delete its own transfer
   with `X-Write-Token` regardless of the admin setting.
-- **Packaging/runtime**: image `hoantrieu/file-transfer-exe:2.0.0-rc.5.1`,
+- **Packaging/runtime**: local image `hoantrieu/file-transfer-exe:2.0.0-rc.5.2`,
   pinned single BusyBox runtime, UID/GID
   `65532:65532`, `/data`, port 18080, read-only rootfs, `no-new-privileges`, all
   capabilities dropped, 256 MiB memory limit and 256 pids. Linux dashboard shows
   `e2ee-v1`, wire counters and fixed policy; compression ratio is shown on the
   sender only because the server stores ciphertext. Health reports version
-  `2.0.0-rc.5.1`.
+  `2.0.0-rc.5.2`.
 - **Checks**: release checks cover old-config detection, health/version, bounded
   runtime, old-volume refusal, encrypted traffic/storage/logs, restart persistence,
   disabled/bounded admin, Compose config and disposable local Docker. Large 10 GiB

@@ -43,7 +43,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 ROOT = Path(__file__).resolve().parent.parent
-VERSION = "2.0.0-rc.5.1"
+VERSION = "2.0.0-rc.5.2"
 RC4_VERSION = "2.0.0-rc.4.0"
 OPEN = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -123,6 +123,7 @@ def check_static(c: Checks) -> None:
         "pids_limit: 256",
         "cap_drop:",
         "- ALL",
+        '# - "192.168.1.61:18443:18443"',
         'test: ["CMD", "/transfer", "-healthcheck"]',
     ]
     casaos = read_text("docker-compose.casaos.yml")
@@ -130,6 +131,7 @@ def check_static(c: Checks) -> None:
         f"image: hoantrieu/file-transfer-exe:{VERSION}",
         "- /DATA/AppData/transfer-exe-rc5/data:/data",
         'ADMIN_TOKEN: ""',
+        'LAN_HTTPS_URL: ""',
         'TRUST_PROXY: "0"',
         'COMPRESS: "auto"',
         "HEALTHCHECK_URL: http://127.0.0.1:18080/api/healthz",
@@ -149,6 +151,7 @@ def check_static(c: Checks) -> None:
             "transfer_rc5_data:/data",
             "transfer_rc5_data:",
             "- ADMIN_TOKEN=${ADMIN_TOKEN:-}",
+            "- LAN_HTTPS_URL=${LAN_HTTPS_URL:-}",
             "- COMPRESS=${COMPRESS:-auto}",
             "- HEALTHCHECK_URL=http://127.0.0.1:18080/api/healthz",
             *compose_common,
@@ -166,6 +169,7 @@ def check_static(c: Checks) -> None:
     for name, text in docs.items():
         low = text.lower()
         c.check(VERSION in text, f"{name} must name {VERSION}")
+        c.check("LAN_HTTPS_URL" in text, f"{name} must document LAN_HTTPS_URL")
         c.check("e2ee-v1" in low, f"{name} must describe e2ee-v1")
         c.check(
             "https" in low
@@ -247,6 +251,8 @@ def check_static(c: Checks) -> None:
         )
 
     deploy = docs["DEPLOY.md"]
+    for token in ("192.168.1.61:18443:18443", "ca.crt", "ca.key", "sha256sum"):
+        c.check(token in deploy, f"DEPLOY.md missing LAN HTTPS setup: {token}")
     c.check(
         "Go 1.25" in docs["README.md"] and "Go 1.24" not in docs["README.md"],
         "README.md must document the Go 1.25 build requirement",
@@ -1011,6 +1017,7 @@ def check_compose_config(d: DockerBackend, c: Checks) -> None:
         c.check("ALL" in caps, f"{name} compose cap_drop ALL = {caps!r}")
         c.check(svc.get("container_name") == "transfer-rc5", f"{name} compose container name")
         env_map = svc.get("environment") or {}
+        c.check(env_map.get("LAN_HTTPS_URL") == "", f"{name} must default LAN HTTPS off")
         admin = env_map.get("ADMIN_TOKEN")
         c.check(admin in (None, ""), f"{name} compose ADMIN_TOKEN default must be empty/disabled")
         c.check(
@@ -1033,6 +1040,7 @@ def check_compose_config(d: DockerBackend, c: Checks) -> None:
                     f"{name} compose volume source = {data_vol.get('source')!r}",
                 )
         ports = svc.get("ports") or []
+        c.check(len(ports) == 1, f"{name} publishes extra ports by default")
         c.check(
             any(str(p.get("target")) == "18080" for p in ports),
             f"{name} compose must publish container port 18080",
@@ -1182,6 +1190,7 @@ def check_docker_runtime(d: DockerBackend, c: Checks, tmp: Path) -> None:
             'test "$(id -u):$(id -g)" = 65532:65532\n'
             'test "$(cat /proc/1/comm)" = transfer\n'
             "test -w /data\n"
+            "test ! -e /data/lan-tls\n"
             "if touch /readonly-check 2>/dev/null; then exit 1; fi\n"
         )
         res = d.run(
@@ -1308,6 +1317,8 @@ def check_docker_runtime(d: DockerBackend, c: Checks, tmp: Path) -> None:
                 f"{old_vol}:/data",
                 "-e",
                 "ADMIN_TOKEN=",
+                "-e",
+                "LAN_HTTPS_URL=https://192.168.1.61:18443",
                 tag,
             ],
             timeout=30,
@@ -1340,7 +1351,7 @@ def check_docker_runtime(d: DockerBackend, c: Checks, tmp: Path) -> None:
         check_out = res.stdout
         assert old_hash in check_out, check_out
         assert "BLOBS_PRESENT" not in check_out, check_out
-        for bad in ["meta.sqlite-wal", "meta.sqlite-shm"]:
+        for bad in ["meta.sqlite-wal", "meta.sqlite-shm", "lan-tls"]:
             assert bad not in check_out, check_out
         c.ok("docker: refuses old rc.4 volume byte-identically without side effects")
     finally:

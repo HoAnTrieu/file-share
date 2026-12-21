@@ -9,7 +9,7 @@ A Matrix-pixel file transfer server with mandatory browser end-to-end encryption
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-39ff14?style=flat-square" alt="MIT license" /></a>
   <a href="go.mod"><img src="https://img.shields.io/badge/go-1.25-00ADD8?style=flat-square&amp;logo=go&amp;logoColor=white" alt="Go 1.25" /></a>
   <a href="docker-compose.yml"><img src="https://img.shields.io/badge/docker-compose-2496ED?style=flat-square&amp;logo=docker&amp;logoColor=white" alt="Docker Compose" /></a>
-  <a href="RELEASE_NOTES.md"><img src="https://img.shields.io/badge/release-v2.0.0--rc.5.1-39ff14?style=flat-square" alt="v2.0.0-rc.5.1 release candidate" /></a>
+  <a href="RELEASE_NOTES.md"><img src="https://img.shields.io/badge/release-v2.0.0--rc.5.2-39ff14?style=flat-square" alt="v2.0.0-rc.5.2 local candidate" /></a>
 </p>
 
 [Get started](#quick-start) · [See the interface](#screenshots) · [Configure](#configuration) · [Deploy to CasaOS](DEPLOY.md)
@@ -123,6 +123,13 @@ For the **Linux/amd64** candidate image and CasaOS instructions,
 see [`docker-compose.casaos.yml`](docker-compose.casaos.yml) and [`DEPLOY.md`](DEPLOY.md).
 Other architectures can build from source until a multi-arch image is published.
 
+**Direct LAN transfers (Docker, local rc.5.2 build):** set
+`LAN_HTTPS_URL=https://192.168.1.61:18443` using your private IPv4 address,
+enable the matching host port mapping and trust the verified public CA on
+each device. [Setup and CA verification](DEPLOY.md#direct-lan-https).
+The default is off. LAN links and QR codes use the LAN origin. Port 18080
+continues to serve the existing proxy. Plain HTTP on a LAN IP stays blocked.
+
 ### Rollback to rc.4 (separate volume)
 
 rc.5 uses separate storage from rc.4. **Rollback to rc.4** means starting the
@@ -203,6 +210,7 @@ of that response is not a decrypted result.
 |---|---|---|
 | `PORT` | `8080` (local), `18080` (homelab) | Host port mapped to container port `18080`. CasaOS sets `18080` directly. |
 | `PUBLIC_URL` | empty | Exact public HTTPS origin, including non-default port, accepted when a proxy rewrites Host. Links use the browser's current origin. |
+| `LAN_HTTPS_URL` | empty | Optional direct Docker listener, e.g. `https://192.168.1.61:18443`. Bind its port on the private host IP and [verify the CA](DEPLOY.md#direct-lan-https). |
 | `MAX_UPLOADS` | `1` | Upload lane capacity, 1–4. |
 | `MAX_DOWNLOADS` | `1` | Download lane capacity, 1–4. |
 | `COMPRESS` | `auto` | Browser-side compression policy sent to the client: `off` (RAW), `auto` (keep GZIP only when smaller), `force` (always GZIP). Stored with each upload at creation and fixed for its lifetime. |
@@ -294,6 +302,8 @@ python -B tests/rc5_release.py
 python -B tests/rc5_crypto.py
 python -B tests/rc5_upload.py
 python -B tests/rc5_download.py
+docker build -t transfer:lan-test .
+python -B tests/rc5_lan_https.py transfer:lan-test
 ```
 
 `tests/rc5_release.py` checks static packaging/documentation, local binary health
@@ -314,7 +324,7 @@ tests/           Go + Python rc.5/Playwright and release checks
 docs/            README screenshots, specs, benchmark notes
 main.go          server entry point
 main_windows.go  Windows dashboard
-version.go       build version (default 2.0.0-rc.5.1)
+version.go       build version (default 2.0.0-rc.5.2)
 Dockerfile       multi-stage pinned BusyBox image
 docker-compose.yml
 ```

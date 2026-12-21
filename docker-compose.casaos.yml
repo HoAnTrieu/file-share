@@ -2,7 +2,7 @@
 # First rc.5 installation: use a fresh directory. See DEPLOY.md.
 services:
   transfer:
-    image: hoantrieu/file-transfer-exe:2.0.0-rc.5.1
+    image: hoantrieu/file-transfer-exe:2.0.0-rc.5.2
     container_name: transfer-rc5
     restart: unless-stopped
     read_only: true
@@ -16,11 +16,14 @@ services:
     pids_limit: 256
     ports:
       - "18080:18080" # requires HTTPS reverse proxy/tunnel; bind 127.0.0.1:18080:18080 for a host proxy
+      # Optional: replace with your private host IP, match LAN_HTTPS_URL and uncomment.
+      # - "192.168.1.61:18443:18443"
     volumes:
       - /DATA/AppData/transfer-exe-rc5/data:/data
     environment:
       ADMIN_TOKEN: "" # empty disables admin listing/deletion (403); set a strong private token to enable
       PUBLIC_URL: "" # HTTPS base URL, e.g. https://files.example.com behind a proxy/tunnel
+      LAN_HTTPS_URL: "" # e.g. https://192.168.1.61:18443; trust ca.crt first (DEPLOY.md)
       TRUST_PROXY: "0" # set to 1 ONLY when access is limited to your trusted proxy
       MAX_UPLOADS: "1"
       MAX_DOWNLOADS: "1"

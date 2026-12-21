@@ -1,6 +1,7 @@
 # DEPLOY.md - Docker on Ubuntu Server (rc.5 release candidate)
 
-**Test image:** `hoantrieu/file-transfer-exe:2.0.0-rc.5.1` (Linux/amd64).
+**Local build:** `hoantrieu/file-transfer-exe:2.0.0-rc.5.2` (Linux/amd64).
+This candidate is unpublished. Build it on the target Docker daemon first.
 The 10 GiB CasaOS/Tunnel test is still pending for this version.
 
 ## 1. Install Docker
@@ -20,11 +21,12 @@ sudo usermod -aG docker $USER
 
 ## 2. CasaOS on Ubuntu
 
-**Upgrading from rc.5.0:** wait for active transfers to finish, stop the
+**Upgrading from rc.5.0 or rc.5.1:** wait for active transfers to finish, stop the
 container and back up its data directory. Update only the image tag in the
 existing CasaOS app. Keep the rc.5 mount, hostname, ports and environment.
 Recreate the container, verify `/api/healthz`, then reload the sender and
 receiver pages to pick up the new scripts. Skip the first-install steps below.
+For optional LAN access, also follow [Direct LAN HTTPS](#direct-lan-https).
 
 This repository's Dockerfile builds a Linux `amd64`/`arm64` image; the container
 listens on port 18080 and persists SQLite and encrypted blobs under `/data`. Check
@@ -60,6 +62,74 @@ the host architecture with `uname -m` (`x86_64` is `amd64`, `aarch64` is
   The page checks the secure context and required APIs before creating an upload
   or reserving a download.
 
+### Direct LAN HTTPS
+
+This optional Docker listener keeps Web Crypto available without routing LAN
+traffic through the public tunnel. Leave `LAN_HTTPS_URL` empty to disable it.
+No CA is created in disabled mode. Use a stable private IPv4 address on the
+Docker host. The port must be 1024–65535 and distinct from the HTTP port.
+Do not include credentials, a path, trailing slash, query or fragment.
+
+1. In the existing Compose service, keep the current HTTP mapping, environment
+   and `/data` mount. Enable the commented port and set the variable. Replace
+   the example IP in **both** places. Example for CasaOS:
+
+   ```yaml
+   ports:
+     - "18080:18080"
+     - "192.168.1.61:18443:18443"
+   environment:
+     LAN_HTTPS_URL: "https://192.168.1.61:18443"
+   ```
+
+   With the other Compose files set `LAN_HTTPS_URL` in `.env` and enable the
+   matching mapping. Recreate the container. Verify `docker port transfer-rc5
+   18443/tcp` reports only `192.168.1.61:18443`. If CasaOS strips the host IP,
+   correct the binding before use. Restrict ingress to your trusted subnet in
+   the Docker-aware firewall. Never forward this port through the router,
+   proxy or tunnel. NAT can make an external client appear private. The app
+   checks the direct IPv4 peer, Host and Origin and ignores proxy IP headers
+   on this listener. Invalid settings, a port conflict or damaged CA files
+   prevent startup; clear the variable and remove the mapping to restore HTTP.
+
+2. Export **only** the public certificate from a trusted host console:
+
+   ```bash
+   docker exec transfer-rc5 sha256sum /data/lan-tls/ca.crt
+   docker cp transfer-rc5:/data/lan-tls/ca.crt ./transfer-lan-ca.crt
+   ```
+
+   Transfer the file over a trusted channel. Compare the exact file's SHA-256
+   with the console result over an independent channel before trusting it.
+   Use `sha256sum transfer-lan-ca.crt` on Linux or
+   `Get-FileHash .\transfer-lan-ca.crt -Algorithm SHA256` in PowerShell.
+   This is the PEM file hash, distinct from a certificate viewer's DER fingerprint.
+   Never export `/data/lan-tls/ca.key` to clients. Keep the directory mode 0700,
+   key mode 0600, owned by UID 65532. Encrypt backups. A stolen CA key can
+   impersonate other sites on devices that trust it.
+
+3. Install the verified `.crt` on each sender and receiver. Prefer a dedicated
+   browser profile with its own certificate store. In Firefox, open Settings →
+   Privacy & Security → Certificates → View Certificates → Authorities → Import
+   and enable website trust. On Windows for Chrome/Edge, open the certificate →
+   Install Certificate → Current User → Trusted Root Certification Authorities.
+   This affects other applications using that user's trust store. Restart the
+   browser and open `https://192.168.1.61:18443`. Stop if a warning appears.
+   Check with `curl --cacert transfer-lan-ca.crt https://192.168.1.61:18443/api/healthz`.
+
+4. Upload from the LAN URL to generate LAN links and QR codes. The public origin
+   still works independently. The same files and queues are reachable via both
+   listeners: a LAN URL does not make a transfer private to the LAN if someone
+   has the full link and knows the public origin. Browser recovery is per origin.
+
+The 90-day server certificate renews on a new handshake within seven days of
+expiry. Restart or IP change issues a new server certificate from the same CA.
+The CA lasts ten years. To retire it, remove the verified root from each trust
+store and disable the listener. For rotation, stop the container, move the
+entire `lan-tls` directory into protected offline storage and restart with LAN
+enabled. Verify the new CA before installing it. Remove trust immediately if
+the key may have leaked. Disabling the port alone leaves trust in place.
+
 ### Fresh rc.5 storage (do not reuse rc.4)
 
 rc.5 uses a new dedicated data directory and **refuses an existing older/rc.4
@@ -67,17 +137,11 @@ database before modifying it**. Links, unfinished uploads and blobs are **not
 migrated**; rc.5 does not open rc.4 volumes for writes, create WAL/blobs in them,
 or upgrade them. Keep the rc.4 volume untouched.
 
-1. On Linux/amd64, pull the image on the host:
-
-   ```bash
-   docker pull hoantrieu/file-transfer-exe:2.0.0-rc.5.1
-   ```
-
-   Alternatively, build from source on the CasaOS host:
+1. Build this candidate from the rc.5.2 source on the CasaOS host:
 
    ```bash
    cd /path/to/file-share
-   docker build --build-arg VERSION=2.0.0-rc.5.1 -t hoantrieu/file-transfer-exe:2.0.0-rc.5.1 .
+   docker build --build-arg VERSION=2.0.0-rc.5.2 -t hoantrieu/file-transfer-exe:2.0.0-rc.5.2 .
    ```
 
 2. In CasaOS choose **App Store → Custom Install → Import Compose** (wording may
@@ -105,7 +169,7 @@ or upgrade them. Keep the rc.4 volume untouched.
    ```
 
    The health response reports the exact version, for example
-   `{"status":"ok","version":"2.0.0-rc.5.1"}`. Verify it matches the image you
+   `{"status":"ok","version":"2.0.0-rc.5.2"}`. Verify it matches the image you
    installed. Loopback HTTP is only for local checks; browser transfers on LAN need
    HTTPS.
 
@@ -241,11 +305,11 @@ The homelab/local compose files use container name `transfer-rc5`, a **fresh
 `transfer_rc5_data` volume**, non-root UID/GID `65532:65532`, read-only root
 filesystem, `no-new-privileges`, dropped capabilities, a 256 MB memory limit,
 256 pids, the binary healthcheck, and `restart: unless-stopped`. Pin the
-`2.0.0-rc.5.1` tag; a local build defaults to the same version.
+`2.0.0-rc.5.2` tag; a local build defaults to the same version.
 
 For local loopback testing, `http://localhost:8080` is a trusted secure context.
-For any other device/LAN, put an HTTPS reverse proxy or tunnel in front and open
-the HTTPS URL. Plain HTTP on LAN only shows instructions; it does not transfer.
+For other devices use direct LAN HTTPS or an HTTPS reverse proxy or tunnel.
+Plain HTTP on LAN only shows instructions; it does not transfer.
 Set `PUBLIC_URL=https://files.example.com` in the compose environment when
 the proxy changes Host. Share links use the browser's origin.
 
@@ -256,7 +320,7 @@ for more.
 The pinned BusyBox image runs as UID `65532` without a package manager. The
 container healthcheck executes `/transfer -healthcheck`, not `curl`/`wget`. The
 healthcheck verifies `/api/healthz`; the release check additionally asserts that
-the reported version is `2.0.0-rc.5.1`.
+the reported version is `2.0.0-rc.5.2`.
 
 Cleanup runs at container startup and every 30 minutes: expired transfers,
 incomplete uploads idle for 24 hours, orphan files, and old temp files. Uploads
@@ -406,7 +470,7 @@ to switch; rc.5 never modifies rc.4 storage.
 
 - Runs as non-root UID/GID 65532 with pinned BusyBox `/bin/sh` and no package manager.
 - Healthcheck: `GET /api/healthz` via `/transfer -healthcheck`; version is
-  reported as `2.0.0-rc.5.1` for this candidate.
+  reported as `2.0.0-rc.5.2` for this candidate.
 - `restart: unless-stopped`.
 - `ADMIN_TOKEN` empty disables admin APIs with HTTP 403; when set, use
   `Authorization: Bearer <token>`. `GET /api/admin/uploads` is bounded (default
