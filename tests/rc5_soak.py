@@ -28,9 +28,9 @@ def source(path, mib, noisy):
     return digest.hexdigest()
 
 
-def transfer(base, path, profile, interrupt):
+def transfer(base, path, profile, interrupt, expected):
     with sync_playwright() as pw, pw.chromium.launch_persistent_context(
-        str(profile), headless=False
+        str(profile.parent / "sender"), headless=True
     ) as ctx:
         page = ctx.new_page()
         page.goto(base)
@@ -40,7 +40,9 @@ def transfer(base, path, profile, interrupt):
         page.on("request", lambda r: created.append(time.monotonic())
                 if r.method == "POST" and r.url == base + "/api/uploads" else None)
         page.click("#uploadBtn")
-        page.wait_for_selector("#shareCard:visible", timeout=1800000)
+        page.wait_for_selector('#shareCard:visible, #speedLine:text-is("UPLOAD STOPPED")', timeout=3600000)
+        assert page.is_visible("#shareCard"), "upload stopped before sharing"
+        assert page.inner_text("#digestValue") == expected
         url = page.inner_text("#shareUrl")
         assert url.startswith(base + "/d/") and "#v1." in url
         qr = page.locator("#qrWrap img")
@@ -51,7 +53,11 @@ def transfer(base, path, profile, interrupt):
         }"""), "QR modules rescaled on desktop"
         sent = time.monotonic()
         print("pre-create / remaining upload seconds", created[0]-start, sent-created[0], flush=True)
-        page.close()
+    # A persistent browser can exit when its last tab closes. Use a new
+    # browser and empty profile so the receiver only has the share link.
+    with sync_playwright() as pw, pw.chromium.launch_persistent_context(
+        str(profile), headless=True
+    ) as ctx:
         page = ctx.new_page()
         ranges = []
         if interrupt:
@@ -76,7 +82,10 @@ def transfer(base, path, profile, interrupt):
           window.savedName = suggestedName;
           return (await navigator.storage.getDirectory()).getFileHandle("out", {create:true});
         }""")
+        receiving = time.monotonic()
         page.goto(url)
+        page.wait_for_selector("#dlBtn:enabled")
+        assert page.inner_text("#digestValue") == expected
         page.click("#dlBtn")
         page.locator("#statusLine", has_text="Download complete.").wait_for(
             timeout=60000 if interrupt else 1800000)
@@ -86,7 +95,8 @@ def transfer(base, path, profile, interrupt):
             assert (ranges[0] == "bytes=0-") == (path.stat().st_size <= 4*MIB)
             print("resume 206", ranges[0])
         assert page.evaluate("savedName") == path.name
-        print("receive seconds", time.monotonic()-sent, flush=True)
+        assert page.inner_text("#digestStatus") == "SHA-256 MATCHED"
+        print("receive seconds", time.monotonic()-receiving, flush=True)
 
 
 def run(image, mib, root, interrupt, noisy):
@@ -100,7 +110,7 @@ def run(image, mib, root, interrupt, noisy):
     try:
         address = docker("port", cid, "18080/tcp")
         assert address.startswith("127.0.0.1:")
-        transfer("http://" + address, path, profile, interrupt)
+        transfer("http://" + address, path, profile, interrupt, expected)
         print("blob KiB on disk", docker("exec", cid, "du", "-sk", "/data/blobs").split()[0])
         # A persistent Chromium profile stores the OPFS payload on disk.
         files = [f for f in profile.rglob("*") if f.is_file() and f.stat().st_size == mib*MIB]
