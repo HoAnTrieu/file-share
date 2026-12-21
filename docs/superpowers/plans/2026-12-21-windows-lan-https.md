@@ -4,7 +4,7 @@
 
 **Goal:** Add the existing opt-in private-CA HTTPS listener to the Windows EXE while preserving HTTP, E2EE, storage and GUI controls.
 
-**Architecture:** Reuse `internal/lanhttps` and the existing `httpx.Server` handler. Keep `control.Controller` as the HTTP lifecycle owner, add a small Windows-only TLS listener lifecycle beside it, and expose both origins through the status tracker. HTTPS is enabled only when `LAN_HTTPS_URL` is valid.
+**Architecture:** Reuse `internal/lanhttps` and the existing `httpx.Server` handler. Keep `control.Controller` as the HTTP lifecycle owner, use a shared lifecycle API in `internal/lanhttps`, and expose both origins through the status tracker. HTTPS is enabled only when `LAN_HTTPS_URL` is valid.
 
 **Tech Stack:** Go 1.25+, Gio Windows GUI, `net/http`, `crypto/tls`, Chromium/Playwright, PowerShell.
 
@@ -173,7 +173,7 @@
   Run:
 
   ```powershell
-  python -B tests/rc5_lan_https_windows.py
+  python -B tests/rc5_lan_https_windows.py .\dist\TRANSFER-EXE-2.0.0-rc.5.2-win64.exe
   ```
 
   Expected: it fails before Windows integration because HTTPS is not available in the EXE.
@@ -198,7 +198,7 @@
   python -B tests/rc5_upload.py
   python -B tests/rc5_download.py
   python -B tests/rc5_release.py --docker
-  python -B tests/rc5_lan_https_windows.py
+  python -B tests/rc5_lan_https_windows.py .\dist\TRANSFER-EXE-2.0.0-rc.5.2-win64.exe
   ```
 
   Expected: all commands exit 0; the Windows integration reports matching

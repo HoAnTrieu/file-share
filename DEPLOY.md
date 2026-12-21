@@ -130,6 +130,52 @@ entire `lan-tls` directory into protected offline storage and restart with LAN
 enabled. Verify the new CA before installing it. Remove trust immediately if
 the key may have leaked. Disabling the port alone leaves trust in place.
 
+### Windows EXE self-signed LAN HTTPS
+
+The Windows rc.5.2 EXE can create the same private CA automatically. In
+PowerShell, from the folder where the EXE stores its `data` directory:
+
+```powershell
+$env:LAN_HTTPS_URL = "https://192.168.1.43:18443" # replace with this PC's private IPv4
+.\transfer.exe
+```
+
+The default EXE data directory is `data` relative to its working directory;
+if using `--data`, use that exact directory below. HTTPS and HTTP are separate
+listeners. HTTP loopback remains available. The dashboard shows the HTTPS URL
+only after startup and tells you where to find `ca.crt`. Invalid configuration
+or a busy port prevents HTTPS from being advertised.
+
+On the Windows host, allow TCP 18443 only on the Private profile and local
+subnet. Run PowerShell as Administrator only for this explicit rule:
+
+```powershell
+New-NetFirewallRule -DisplayName "TRANSFER.EXE LAN HTTPS" -Direction Inbound `
+  -Protocol TCP -LocalPort 18443 -Action Allow -Profile Private `
+  -RemoteAddress LocalSubnet
+```
+
+Export only the public CA and compare the exact file hash over a separate,
+trusted channel:
+
+```powershell
+Get-FileHash .\data\lan-tls\ca.crt -Algorithm SHA256
+Copy-Item .\data\lan-tls\ca.crt .\transfer-lan-ca.crt
+Get-FileHash .\transfer-lan-ca.crt -Algorithm SHA256
+```
+
+Securely transfer the verified `.crt` to every sender and receiver. Never copy
+or share `data\lan-tls\ca.key`. On each client PC, open the verified `.crt`,
+choose **Install Certificate → Current User → Trusted Root Certification
+Authorities**, then restart the browser. This changes trust for applications
+using that user's certificate store. Chrome/Edge then use Web Crypto normally.
+Do not bypass certificate warnings for real transfers. The CA is created once
+and survives restart. For rotation, stop the EXE, move the entire `lan-tls`
+directory to protected offline storage, restart, then verify and install the
+new `ca.crt`. Remove the old CA from every client. Clearing `LAN_HTTPS_URL`
+and restarting disables the listener but does not remove installed trust.
+Windows Firewall and certificate trust are never changed automatically.
+
 ### Fresh rc.5 storage (do not reuse rc.4)
 
 rc.5 uses a new dedicated data directory and **refuses an existing older/rc.4

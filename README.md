@@ -118,7 +118,8 @@ existing rc.5 volume for patch updates. A first rc.5 installation uses a **fresh
 pre-rc.5/rc.4 volume: previous links and unfinished transfers are **not migrated**
 or supported, and rc.5 does not modify old volumes. Keep any rc.4 volume untouched;
 see the rollback note below.
-Copy `.env.example` to `.env` to change `PORT`, `PUBLIC_URL`, or lane capacity.
+Copy `.env.example` to `.env` to change `PORT`, `PUBLIC_URL`,
+`LAN_HTTPS_URL`, or lane capacity.
 For the **Linux/amd64** candidate image and CasaOS instructions,
 see [`docker-compose.casaos.yml`](docker-compose.casaos.yml) and [`DEPLOY.md`](DEPLOY.md).
 Other architectures can build from source until a multi-arch image is published.
@@ -129,6 +130,11 @@ enable the matching host port mapping and trust the verified public CA on
 each device. [Setup and CA verification](DEPLOY.md#direct-lan-https).
 The default is off. LAN links and QR codes use the LAN origin. Port 18080
 continues to serve the existing proxy. Plain HTTP on a LAN IP stays blocked.
+
+The Windows rc.5.2 EXE also supports `LAN_HTTPS_URL` and creates a private CA
+under its configured data directory. It never changes Windows certificate trust
+or Firewall settings automatically. See
+[`DEPLOY.md`](DEPLOY.md#windows-exe-self-signed-lan-https) for setup.
 
 ### Rollback to rc.4 (separate volume)
 

@@ -7,6 +7,10 @@ The HTTPS port shares storage and queues with the tunnel. Links and QR codes
 use the browser origin. Keep the rc.5 volume, including the private CA key,
 protected. This candidate has not been published.
 
+The Windows EXE supports the same opt-in `LAN_HTTPS_URL` listener and private
+CA under its data directory. CA installation and Windows Firewall changes
+remain explicit user steps. See `DEPLOY.md`.
+
 ## Changes in rc.5.1
 
 For testing on Linux/amd64. From rc.5.0, keep the existing rc.5 data mount.

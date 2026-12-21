@@ -261,6 +261,9 @@ def check_static(c: Checks) -> None:
         "docker build" in deploy and f"--build-arg VERSION={VERSION}" in deploy,
         "DEPLOY.md must give the local rc.5 image build command",
     )
+    for name, text in docs.items():
+        c.check("LAN_HTTPS_URL" in text, f"{name} must document opt-in LAN HTTPS")
+    c.check("Get-FileHash" in deploy, "DEPLOY.md must document Windows CA hash verification")
     c.check(
         "sudo install -d -o 65532 -g 65532 -m 750 /DATA/AppData/transfer-exe-rc5/data" in deploy,
         "DEPLOY.md must create the fresh rc.5 bind directory with correct ownership",
