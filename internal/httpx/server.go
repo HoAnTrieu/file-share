@@ -120,7 +120,7 @@ func (s *Server) RunCleanup() (storage.CleanupResult, error) {
 	})
 	if err != nil {
 		if s.tracker != nil {
-			s.tracker.Log("cleanup error: " + err.Error())
+			s.tracker.Log("cleanup failed")
 		}
 		return res, err
 	}
@@ -309,7 +309,7 @@ func (s *Server) handleAdminUploads(w http.ResponseWriter, r *http.Request) {
 	limit, offset := adminListWindow(r)
 	list, err := s.st.ListTransferSummaries(limit, offset)
 	if err != nil {
-		jsonErr(w, "server_error", err.Error(), 500)
+		serverError(w)
 		return
 	}
 	out := make([]map[string]any, 0, len(list))
@@ -383,6 +383,15 @@ func (s *Server) clientIP(r *http.Request) string {
 		return ip.Unmap().String()
 	}
 	return host
+}
+
+// Keep storage paths, SQL errors and capacity details out of public responses.
+func serverError(w http.ResponseWriter) {
+	jsonErr(w, "server_error", "internal server error", http.StatusInternalServerError)
+}
+
+func insufficientStorage(w http.ResponseWriter) {
+	jsonErr(w, "insufficient_storage", "insufficient storage", http.StatusInsufficientStorage)
 }
 
 func jsonErr(w http.ResponseWriter, code, msg string, status int) {

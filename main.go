@@ -153,15 +153,11 @@ func main() {
 	}
 	defer closeDash()
 	log.Printf("transfer %s (e2ee-v1) listening on http://%s", cfg.Version, cfg.Listen)
-	log.Printf("data dir: %s", cfg.DataDir)
-	if cfg.BaseURL != "" {
-		log.Printf("base url: %s", cfg.BaseURL)
-	}
 
 	cleanup := func() {
 		res, err := srv.RunCleanup()
 		if err != nil {
-			log.Printf("cleanup error: %v", err)
+			log.Print("cleanup failed")
 			return
 		}
 		if res.Total() > 0 {

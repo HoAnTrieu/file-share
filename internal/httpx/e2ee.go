@@ -73,7 +73,7 @@ func (s *Server) createUpload(w http.ResponseWriter, r *http.Request) {
 	chunk := s.chunkSize()
 	logicalTotal := int64(*req.Count) * int64(chunk)
 	if err := s.st.EnsureFreeSpace(logicalTotal); err != nil {
-		jsonErr(w, "insufficient_storage", err.Error(), 507)
+		insufficientStorage(w)
 		return
 	}
 	id := s.st.NewID()
@@ -83,14 +83,14 @@ func (s *Server) createUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		jsonErr(w, "server_error", err.Error(), 500)
+		serverError(w)
 		return
 	}
 	u, token, err := s.st.CreateTransferWithID(id, *req.Count, *req.ExpiryDays, s.cfg.CompressionMode)
 	if err != nil {
 		s.q.Cancel(qs.TicketID)
 		s.syncQueue()
-		jsonErr(w, "server_error", err.Error(), 500)
+		serverError(w)
 		return
 	}
 	if s.tracker != nil && qs.State == string(queue.StateActive) {
@@ -138,7 +138,7 @@ func (s *Server) loadTransferForWrite(w http.ResponseWriter, r *http.Request, id
 		return nil
 	}
 	if err != nil {
-		jsonErr(w, "server_error", err.Error(), 500)
+		serverError(w)
 		return nil
 	}
 	if !s.st.VerifyWriteToken(u, r.Header.Get("X-Write-Token")) {
@@ -160,7 +160,7 @@ func (s *Server) requireUploading(w http.ResponseWriter, id string) *storage.Tra
 		return nil
 	}
 	if err != nil {
-		jsonErr(w, "server_error", err.Error(), 500)
+		serverError(w)
 		return nil
 	}
 	if s.st.IsExpired(u) {
@@ -221,7 +221,7 @@ func (s *Server) uploadStatus(w http.ResponseWriter, r *http.Request, id string)
 	}
 	parts, err := s.st.ListParts(id)
 	if err != nil {
-		jsonErr(w, "server_error", "could not list parts", 500)
+		serverError(w)
 		return
 	}
 	partList := make([]map[string]any, 0, len(parts))
@@ -250,7 +250,7 @@ func (s *Server) uploadStatus(w http.ResponseWriter, r *http.Request, id string)
 			return
 		}
 		if qerr != nil {
-			jsonErr(w, "server_error", qerr.Error(), 500)
+			serverError(w)
 			return
 		}
 		resp["queue"] = qs
@@ -283,7 +283,7 @@ func (s *Server) admitPart(w http.ResponseWriter, r *http.Request, id string, pa
 		return "", nil
 	}
 	if qerr != nil {
-		jsonErr(w, "server_error", qerr.Error(), 500)
+		serverError(w)
 		return "", nil
 	}
 	if qs.State != string(queue.StateActive) {
@@ -360,7 +360,7 @@ func (s *Server) uploadPart(w http.ResponseWriter, r *http.Request, id string, p
 	controller := http.NewResponseController(w)
 	limit := time.Now().Add(5 * time.Minute)
 	if err := controller.SetReadDeadline(limit); err != nil && !errors.Is(err, http.ErrNotSupported) {
-		jsonErr(w, "server_error", "could not set upload deadline", 500)
+		serverError(w)
 		return
 	}
 	if err := r.Context().Err(); err != nil {
@@ -398,7 +398,7 @@ func (s *Server) uploadPart(w http.ResponseWriter, r *http.Request, id string, p
 	}
 	releaseReserve, err := s.st.ReserveWrite(reserveSize)
 	if err != nil {
-		jsonErr(w, "insufficient_storage", err.Error(), 507)
+		insufficientStorage(w)
 		return
 	}
 	defer releaseReserve()
@@ -415,7 +415,7 @@ func (s *Server) uploadPart(w http.ResponseWriter, r *http.Request, id string, p
 			jsonErr(w, "corrupt_transfer", "unsafe storage path", 409)
 			return
 		}
-		jsonErr(w, "insufficient_storage", err.Error(), 507)
+		insufficientStorage(w)
 		return
 	}
 	defer s.st.RemovePartTemp(tmpRel)
@@ -454,7 +454,7 @@ func (s *Server) uploadPart(w http.ResponseWriter, r *http.Request, id string, p
 			}
 			if _, werr := disk.Write(buf[:n]); werr != nil {
 				tmp.Close()
-				jsonErr(w, "insufficient_storage", werr.Error(), 507)
+				insufficientStorage(w)
 				return
 			}
 			h.Write(buf[:n])
@@ -480,16 +480,16 @@ func (s *Server) uploadPart(w http.ResponseWriter, r *http.Request, id string, p
 			jsonErr(w, "upload_timeout", "part read timed out", http.StatusRequestTimeout)
 			return
 		}
-		jsonErr(w, "bad_request", readErr.Error(), 400)
+		jsonErr(w, "bad_request", "could not read part body", 400)
 		return
 	}
 	if err := tmp.Sync(); err != nil {
 		tmp.Close()
-		jsonErr(w, "insufficient_storage", err.Error(), 507)
+		insufficientStorage(w)
 		return
 	}
 	if err := tmp.Close(); err != nil {
-		jsonErr(w, "insufficient_storage", err.Error(), 507)
+		insufficientStorage(w)
 		return
 	}
 	if written < storage.MinRecordSize {
@@ -526,7 +526,7 @@ func (s *Server) uploadPart(w http.ResponseWriter, r *http.Request, id string, p
 		jsonErr(w, "conflict", "part already uploaded with different content", 409)
 		return
 	} else if !errors.Is(err, storage.ErrNotFound) {
-		jsonErr(w, "server_error", "could not read part metadata", 500)
+		serverError(w)
 		return
 	}
 	finalPath := s.st.PartPath(id, partNo)
@@ -535,12 +535,12 @@ func (s *Server) uploadPart(w http.ResponseWriter, r *http.Request, id string, p
 			jsonErr(w, "corrupt_part", "unsafe part destination", 409)
 			return
 		}
-		jsonErr(w, "insufficient_storage", err.Error(), 507)
+		insufficientStorage(w)
 		return
 	}
 	if err := s.st.AddPart(id, partNo, written, checksum, finalPath); err != nil {
 		_ = s.st.RemovePart(id, partNo)
-		jsonErr(w, "server_error", err.Error(), 500)
+		serverError(w)
 		return
 	}
 	received := s.st.StoredBytes(id)
@@ -601,7 +601,7 @@ func (s *Server) completeUpload(w http.ResponseWriter, r *http.Request, id strin
 		return
 	}
 	if err != nil {
-		jsonErr(w, "server_error", err.Error(), 500)
+		serverError(w)
 		return
 	}
 	if !s.st.VerifyWriteToken(u2, r.Header.Get("X-Write-Token")) {
@@ -646,7 +646,7 @@ func (s *Server) completeUpload(w http.ResponseWriter, r *http.Request, id strin
 			return false
 		}
 		if qerr != nil {
-			jsonErr(w, "server_error", qerr.Error(), 500)
+			serverError(w)
 			return false
 		}
 		if qs.State != string(queue.StateActive) {
@@ -666,7 +666,7 @@ func (s *Server) completeUpload(w http.ResponseWriter, r *http.Request, id strin
 	}
 	parts, err := s.st.ListParts(id)
 	if err != nil {
-		jsonErr(w, "server_error", err.Error(), 500)
+		serverError(w)
 		return
 	}
 	if len(parts) != u2.Count {
@@ -731,7 +731,7 @@ func (s *Server) completeUpload(w http.ResponseWriter, r *http.Request, id strin
 			jsonErr(w, "not_found", "upload not found", 404)
 			return
 		}
-		jsonErr(w, "server_error", err.Error(), 500)
+		serverError(w)
 		return
 	}
 	s.q.ReleaseUpload(id)
@@ -757,7 +757,7 @@ func (s *Server) deleteUpload(w http.ResponseWriter, r *http.Request, id string)
 		return
 	}
 	if err != nil {
-		jsonErr(w, "server_error", err.Error(), 500)
+		serverError(w)
 		return
 	}
 	authorized := s.adminAuthorized(r)
@@ -771,7 +771,7 @@ func (s *Server) deleteUpload(w http.ResponseWriter, r *http.Request, id string)
 	s.q.CancelTransfer(id)
 	s.syncQueue()
 	if err := s.st.DeleteTransfer(id); err != nil {
-		jsonErr(w, "server_error", err.Error(), 500)
+		serverError(w)
 		return
 	}
 	if s.tracker != nil {

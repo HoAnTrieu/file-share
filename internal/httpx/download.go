@@ -124,7 +124,7 @@ func (s *Server) loadDownloadTarget(w http.ResponseWriter, dr downloadRequest) (
 		return nil, false
 	}
 	if err != nil {
-		jsonErr(w, "server_error", err.Error(), 500)
+		serverError(w)
 		return nil, false
 	}
 	if s.st.IsExpired(u) {
@@ -188,7 +188,7 @@ func (s *Server) handleDownloadQueueReservation(w http.ResponseWriter, target *d
 		return
 	}
 	if qerr != nil {
-		jsonErr(w, "server_error", qerr.Error(), 500)
+		serverError(w)
 		return
 	}
 	s.syncQueue()
@@ -244,7 +244,7 @@ func (s *Server) admitDownload(w http.ResponseWriter, r *http.Request, target *d
 		return nil, false
 	}
 	if qerr != nil {
-		jsonErr(w, "server_error", qerr.Error(), 500)
+		serverError(w)
 		return nil, false
 	}
 	if qs.State != string(queue.StateActive) {
@@ -271,7 +271,7 @@ func (s *Server) admitDownload(w http.ResponseWriter, r *http.Request, target *d
 		if errors.Is(err, storage.ErrDownloadLimit) {
 			jsonErr(w, "rate_limited", "download limit reached", 429)
 		} else {
-			jsonErr(w, "server_error", "could not record download", 500)
+			serverError(w)
 		}
 		return nil, false
 	}
