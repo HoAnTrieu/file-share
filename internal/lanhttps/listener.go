@@ -21,6 +21,7 @@ type Listener struct {
 	done   chan error
 	once   sync.Once
 	err    error
+	closed chan struct{}
 }
 
 // Start creates no files and opens no sockets when rawURL is empty.
@@ -54,6 +55,7 @@ func Start(dataDir, rawURL string, handler http.Handler) (*Listener, error) {
 		server: server,
 		ln:     ln,
 		done:   make(chan error, 1),
+		closed: make(chan struct{}),
 	}
 	go func() {
 		err := server.ServeTLS(ln, "", "")
@@ -73,6 +75,16 @@ func (l *Listener) URL() string {
 	return l.url
 }
 
+// OriginsWithListener copies HTTP origins and adds LAN HTTPS only after it
+// has started successfully.
+func OriginsWithListener(httpOrigins []string, l *Listener) []string {
+	origins := append([]string(nil), httpOrigins...)
+	if l != nil && l.URL() != "" {
+		origins = append(origins, l.URL())
+	}
+	return origins
+}
+
 // Shutdown closes the listener and waits for the serving goroutine.
 func (l *Listener) Shutdown(ctx context.Context) error {
 	if l == nil {
@@ -80,9 +92,21 @@ func (l *Listener) Shutdown(ctx context.Context) error {
 	}
 	var shutdownErr error
 	l.once.Do(func() {
+		defer close(l.closed)
 		shutdownErr = l.server.Shutdown(ctx)
 	})
 	select {
+	case <-l.closed:
+		l.mu.Lock()
+		serveErr := l.err
+		l.mu.Unlock()
+		if errors.Is(serveErr, http.ErrServerClosed) {
+			return shutdownErr
+		}
+		if shutdownErr != nil {
+			return shutdownErr
+		}
+		return serveErr
 	case <-l.done:
 		l.mu.Lock()
 		serveErr := l.err

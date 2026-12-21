@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 )
@@ -38,7 +39,11 @@ func TestWindowsListenerServesAndShutsDown(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer l.Shutdown(context.Background())
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = l.Shutdown(ctx)
+	})
 	ca := mustPool(t, filepath.Join(dir, "lan-tls", "ca.crt"))
 	client := &http.Client{Transport: &http.Transport{
 		TLSClientConfig: &tls.Config{RootCAs: ca, MinVersion: tls.VersionTLS12},
@@ -51,7 +56,9 @@ func TestWindowsListenerServesAndShutsDown(t *testing.T) {
 	if res.StatusCode != http.StatusOK || l.URL() != "https://"+addr.String() {
 		t.Fatalf("status=%d url=%q", res.StatusCode, l.URL())
 	}
-	if err := l.Shutdown(context.Background()); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := l.Shutdown(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := client.Get("https://" + addr.String() + "/api/healthz"); err == nil {
@@ -79,7 +86,70 @@ func TestWindowsListenerRejectsBadOrOccupiedURL(t *testing.T) {
 	}
 }
 
+func TestWindowsListenerAdvertisesOnlyStartedLANURL(t *testing.T) {
+	addr := testPrivateAddr(t)
+	h := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})
+	started, err := Start(t.TempDir(), "https://"+addr.String(), h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer started.Shutdown(context.Background())
+	if got := started.URL(); got != "https://"+addr.String() {
+		t.Fatalf("started URL = %q", got)
+	}
+	var disabled *Listener
+	if got := disabled.URL(); got != "" {
+		t.Fatalf("disabled URL = %q", got)
+	}
+}
+
+func TestWindowsListenerStartErrorDoesNotAdvertiseOrigin(t *testing.T) {
+	dir := t.TempDir()
+	addr := testPrivateAddr(t)
+	occupied, err := net.Listen("tcp", addr.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer occupied.Close()
+	listener, startErr := Start(dir, "https://"+addr.String(), http.NotFoundHandler())
+	if startErr == nil || listener != nil {
+		t.Fatalf("occupied listener=%v err=%v", listener, startErr)
+	}
+	if listener != nil && listener.URL() != "" {
+		t.Fatalf("failed start advertised %q", listener.URL())
+	}
+}
+
+func TestOriginsWithListenerKeepsHTTPAndAddsOnlyStartedHTTPS(t *testing.T) {
+	httpURLs := []string{"http://192.168.1.43:18080", "http://localhost:18080"}
+	if got := OriginsWithListener(httpURLs, nil); !reflect.DeepEqual(got, httpURLs) {
+		t.Fatalf("disabled origins = %#v", got)
+	}
+	ip := testPrivateIP(t)
+	addr := net.JoinHostPort(ip.String(), "18443")
+	listener, err := Start(t.TempDir(), "https://"+addr, http.NotFoundHandler())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = listener.Shutdown(ctx)
+	})
+	want := append(append([]string(nil), httpURLs...), "https://"+addr)
+	if got := OriginsWithListener(httpURLs, listener); !reflect.DeepEqual(got, want) {
+		t.Fatalf("origins = %#v, want %#v", got, want)
+	}
+}
+
 func testPrivateAddr(t *testing.T) netip.AddrPort {
+	t.Helper()
+	ip := testPrivateIP(t)
+	port := freeTestPortFor(t, ip)
+	return netip.AddrPortFrom(ip, port)
+}
+
+func testPrivateIP(t *testing.T) netip.Addr {
 	t.Helper()
 	ifaces, err := net.Interfaces()
 	if err != nil {
@@ -106,16 +176,15 @@ func testPrivateAddr(t *testing.T) netip.AddrPort {
 				}
 			}
 			if ip.IsValid() && ip.IsPrivate() {
-				port := freeTestPort(t, ip)
-				return netip.AddrPortFrom(ip, port)
+				return ip
 			}
 		}
 	}
 	t.Skip("no private IPv4 interface available")
-	return netip.AddrPort{}
+	return netip.Addr{}
 }
 
-func freeTestPort(t *testing.T, ip netip.Addr) uint16 {
+func freeTestPortFor(t *testing.T, ip netip.Addr) uint16 {
 	t.Helper()
 	ln, err := net.Listen("tcp", netip.AddrPortFrom(ip, 0).String())
 	if err != nil {

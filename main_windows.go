@@ -142,8 +142,9 @@ func main() {
 		return lanListener
 	}
 	if err := startLAN(); err != nil {
-		tracker.SetServer(ctl.Running(), fmt.Errorf("LAN HTTPS unavailable"))
-		tracker.Log("error: LAN HTTPS unavailable; check LAN_HTTPS_URL, port and CA files")
+		recordLANFailure(tracker, ctl.Running())
+	} else if lan := getLAN(); lan != nil {
+		recordLANReady(tracker, lan)
 	}
 
 	if ctl.Running() {
@@ -198,13 +199,17 @@ func main() {
 				return err
 			}
 			if err := ctl.Restart(); err != nil {
-				_ = startLAN()
+				if startErr := startLAN(); startErr != nil {
+					recordLANFailure(tracker, ctl.Running())
+				}
+				tracker.SetURLs(urlsForPortWithLAN(cfg.BaseURL, ctl.Port(), getLAN()))
 				return err
 			}
 			srv.ResetQueue()
 			if err := startLAN(); err != nil {
-				tracker.SetServer(ctl.Running(), fmt.Errorf("LAN HTTPS unavailable"))
-				tracker.Log("error: LAN HTTPS unavailable; check LAN_HTTPS_URL, port and CA files")
+				recordLANFailure(tracker, ctl.Running())
+			} else if lan := getLAN(); lan != nil {
+				recordLANReady(tracker, lan)
 			}
 			tracker.SetURLs(urlsForPortWithLAN(cfg.BaseURL, ctl.Port(), getLAN()))
 			return nil
@@ -233,11 +238,17 @@ func urlsForPort(baseURL string, port int) []string {
 }
 
 func urlsForPortWithLAN(baseURL string, port int, lan *lanhttps.Listener) []string {
-	urls := urlsForPort(baseURL, port)
-	if lan != nil && lan.URL() != "" {
-		urls = append(urls, lan.URL())
-	}
-	return urls
+	return lanhttps.OriginsWithListener(urlsForPort(baseURL, port), lan)
+}
+
+func recordLANFailure(tracker *status.Tracker, running bool) {
+	tracker.SetServer(running, fmt.Errorf("LAN HTTPS unavailable"))
+	tracker.Log("error: LAN HTTPS unavailable; check LAN_HTTPS_URL, port and CA files")
+}
+
+func recordLANReady(tracker *status.Tracker, lan *lanhttps.Listener) {
+	tracker.Log("LAN HTTPS: " + lan.URL())
+	tracker.Log("export and trust /data/lan-tls/ca.crt; never share ca.key")
 }
 
 func logShare(tracker *status.Tracker, port int) {
