@@ -172,5 +172,22 @@
     return { call, close };
   }
 
-  global.RC5 = Object.freeze({ supported, worker, link, parse });
+  function showDigest(hex = "") {
+    const value = document.getElementById("digestValue");
+    const button = document.getElementById("copyDigest");
+    document.getElementById("digestPanel").hidden = !hex;
+    value.textContent = hex;
+    button.onclick = !hex ? null : async () => {
+      try {
+        await navigator.clipboard.writeText(hex);
+        toast("SHA-256 COPIED");
+      } catch {
+        if (value.textContent !== hex) return;
+        document.getSelection().selectAllChildren(value);
+        toast("SHA-256 SELECTED · COPY MANUALLY");
+      }
+    };
+  }
+
+  global.RC5 = Object.freeze({ supported, worker, link, parse, showDigest });
 })(typeof window !== "undefined" ? window : globalThis);

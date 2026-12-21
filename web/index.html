@@ -54,10 +54,19 @@
         <div class="meta" id="fileMeta">-</div>
         <div class="bar" aria-hidden="true"><span id="fileBar" style="width:0%"></span></div>
       </div>
-      <div class="muted" id="filePct" role="status" aria-live="polite">0%</div>
     </div>
-    <div class="muted" id="speedLine" style="margin-top:8px">-</div>
+    <div class="file-status" role="status">
+      <span id="speedLine">-</span>
+      <span id="filePct">0%</span>
+    </div>
     <div class="muted" id="compressionLine" style="margin-top:4px">-</div>
+    <div id="digestPanel" hidden>
+      <div class="row">
+        <span class="muted">FILE SHA-256</span>
+        <button type="button" class="btn secondary" id="copyDigest">[ COPY SHA-256 ]</button>
+      </div>
+      <code id="digestValue"></code>
+    </div>
   </div>
 
   <div class="queued" id="queuePanel" style="display:none" aria-live="polite">

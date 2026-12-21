@@ -479,6 +479,13 @@ async def test_full_upload(browser, base: str) -> None:
     await page.goto(base + "/", wait_until="load")
     await select_file(page, filename, mime, data)
     # First pass is before Create.
+    await page.evaluate("""() => {
+        window.stages = new Set();
+        const line = document.querySelector('#speedLine');
+        new MutationObserver(() => stages.add(line.textContent))
+          .observe(line, {childList: true});
+        navigator.clipboard.writeText = async text => { window.copied = text; };
+    }""")
     assert await page.evaluate("() => window.__reads") == 0
     await page.click("#uploadBtn")
     link = await wait_share(page, timeout=60000)
@@ -497,6 +504,13 @@ async def test_full_upload(browser, base: str) -> None:
     assert await page.evaluate("() => window.__reads") == 2 * len(data)
     assert await page.evaluate("() => window.__putMax") <= 3
     assert await page.evaluate("() => window.__putCount") == 3
+    stages = await page.evaluate("Array.from(window.stages)")
+    assert "1/2 · HASHING FILE (SHA-256)" in stages, stages
+    assert any(s.startswith("2/2 · UPLOADING") for s in stages)
+    digest = hashlib.sha256(data).hexdigest()
+    assert await page.inner_text("#digestValue") == digest
+    await page.click("#copyDigest")
+    assert await page.evaluate("window.copied") == digest
 
     # Final UI compression details.
     line = (await page.locator("#compressionLine").text_content() or "")
@@ -552,6 +566,14 @@ async def test_full_upload(browser, base: str) -> None:
         "async () => (await fetch('/api/healthz', {cache:'no-store'})).headers.get('content-type')"
     )
     assert "application/json" in (csp or "")
+    await page.set_viewport_size({"width": 360, "height": 740})
+    assert await page.eval_on_selector("#digestValue", "el => el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().right <= innerWidth")
+    await page.evaluate("() => { navigator.clipboard.writeText = async () => { throw Error('denied'); }; }")
+    await page.click("#copyDigest")
+    await page.wait_for_function("document.getSelection().toString() === document.querySelector('#digestValue').textContent")
+    await select_file(page, "other.bin", mime, b"other")
+    assert await page.is_hidden("#digestPanel")
+    assert await page.text_content("#digestValue") == ""
     await ctx.close()
     print("ok full encrypted upload, two reads, link/QR warning, no request/storage/log leaks")
 

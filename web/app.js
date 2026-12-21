@@ -813,7 +813,7 @@ function renderHashProgress(file, read, startTime) {
   const pct = file.size > 0 ? Math.floor(read * 100 / file.size) : 0;
   $("fileBar").style.width = Math.min(100, pct) + "%";
   $("filePct").textContent = Math.min(100, pct) + "%";
-  $("speedLine").textContent = "HASHING SOURCE";
+  $("speedLine").textContent = "1/2 · HASHING FILE (SHA-256)";
   const elapsed = Math.max(0.001, (performance.now() - startTime) / 1000);
   const speed = read / elapsed;
   $("fileMeta").textContent = `${formatBytes(file.size)} · ${formatBytes(Math.round(speed))}/s`;
@@ -1058,7 +1058,7 @@ function renderUploadProgress(ctx, overridePhase) {
   const eta = speed > 0 && shown < state.size
     ? ` · ETA ${Math.ceil((state.size - shown) / speed)}s` : "";
   $("fileMeta").textContent = `${formatBytes(state.size)} · ${formatBytes(Math.round(speed))}/s${eta}`;
-  $("speedLine").textContent = `${ctx.phase} · part ${ctx.doneSet.size}/${state.totalParts}` +
+  $("speedLine").textContent = `2/2 · ${ctx.phase} · part ${ctx.doneSet.size}/${state.totalParts}` +
     (ctx.retries ? ` · retries ${ctx.retries}` : "");
   let raw = 0, gzip = 0, original = 0, stored = 0;
   for (const n of ctx.doneSet) {
@@ -1452,6 +1452,7 @@ function showShare(link, expiresAt) {
 }
 
 function resetUploadUi() {
+  RC5.showDigest();
   selectedFile = null;
   $("filePanel").style.display = "none";
   $("shareCard").style.display = "none";
@@ -1623,6 +1624,8 @@ async function uploadFlow(run, file) {
   run.workers.add(hashWorker);
   const originalSha256 = await hashFileOnce(run, file, hashWorker);
   checkAbort(run.signal);
+  RC5.showDigest(originalSha256);
+  $("speedLine").textContent = "1/2 · HASH COMPLETE";
 
   let match = null;
   if (run.recoveryEnabled) {
@@ -1694,6 +1697,7 @@ function selectFile(f) {
     toast(st.message.split(" — ")[0]);
     return;
   }
+  RC5.showDigest();
   let meta;
   try {
     meta = validateFileMeta(f);
@@ -1742,6 +1746,7 @@ async function startUpload() {
     completed: false,
   };
   activeRun = run;
+  RC5.showDigest();
   $("uploadBtn").disabled = true;
   $("cancelBtn").style.display = "inline-block";
   $("shareCard").style.display = "none";
@@ -1752,6 +1757,7 @@ async function startUpload() {
     await uploadFlow(run, run.file);
   } catch (raw) {
     const err = normalizeError(raw, run.signal);
+    if (err.kind === "source_changed" || err.kind === "verify") RC5.showDigest();
     if (err.kind === "unload") {
       // Page is navigating away: keep encrypted state for recovery.
     } else if (err.kind === "cancelled") {
