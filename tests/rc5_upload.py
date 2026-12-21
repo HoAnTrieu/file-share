@@ -636,7 +636,7 @@ async def test_busy_recovery(browser, base):
         await page.goto(base)
         await select_file(page, "busy.bin", "application/octet-stream", data)
         await page.click("#uploadBtn")
-        await page.wait_for_selector('#shareCard:visible, #speedLine:text-is("UPLOAD STOPPED")', timeout=35000)
+        await page.wait_for_selector('#shareCard:visible, #speedLine:text-is("UPLOAD STOPPED")', timeout=60000)
         assert await page.is_visible("#shareCard"), (len(parts), len(status_checks), len(manifests))
         assert len(parts) == 5 and len(set(parts)) == 1
         assert len(status_checks) == 2
@@ -660,6 +660,13 @@ async def test_retry_limits(browser, base):
         try:
             await page.route("**/api/uploads/*/parts/*", fail)
             await page.goto(base)
+            if scenario == "cancel":
+                # Give slow runners time to click; the real sleep must still
+                # abort within the 6s assertion below.
+                await page.evaluate("""() => {
+                  const original = window.sleep;
+                  window.sleep = (_, signal) => original(30000, signal);
+                }""")
             if scenario == "exhaust":
                 # Compress only the backoff delays; keep network and UI timers real.
                 await page.evaluate("""() => {

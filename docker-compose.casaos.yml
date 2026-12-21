@@ -1,8 +1,8 @@
-# Local rc.5 candidate: build this tag on the CasaOS host before importing.
-# Use fresh rc.5 storage in a new directory; older data is not migrated. See DEPLOY.md.
+# Linux/amd64 release candidate. Keep the existing rc.5 data mount on upgrade.
+# First rc.5 installation: use a fresh directory. See DEPLOY.md.
 services:
   transfer:
-    image: hoantrieu/file-transfer-exe:2.0.0-rc.5.0
+    image: hoantrieu/file-transfer-exe:2.0.0-rc.5.1
     container_name: transfer-rc5
     restart: unless-stopped
     read_only: true

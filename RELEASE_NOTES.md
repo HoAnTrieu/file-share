@@ -1,9 +1,18 @@
-# TRANSFER.EXE 2.0.0-rc.5.0 (local candidate, unpublished)
+# TRANSFER.EXE 2.0.0-rc.5.1 (release candidate)
 
-**Do not publish or deploy yet.** This is a local-only release candidate on branch
-`release/2.0.0-rc.5`; no Docker image has been pushed and no production host,
-container or volume has been changed. Independent security review and large-file
-evidence are required before any release claim.
+For testing on Linux/amd64. From rc.5.0, keep the existing rc.5 data mount.
+The previous CasaOS 10 GiB runs stopped during upload. Repeat that test on a
+stable connection before relying on large transfers.
+
+- The sender labels hashing and uploading separately. Both pages let you copy
+  the original SHA-256. The receiver reports a match after verification.
+- Part PUT, status GET and Complete recover from longer interruptions with up to
+  eight delayed retries per operation. HTTP 507 preserves recovery state when
+  enabled. Cancel still discards the upload.
+- HTTP errors and cleanup logs omit internal SQL and filesystem details.
+  Storage listings use bounded pages. The wire format and database schema are unchanged.
+
+## rc.5 requirements
 
 - **Mandatory browser E2EE (`e2ee-v1`)**: AES-256-GCM + HKDF-SHA-256 per upload,
   authenticated encrypted manifest, immutable ciphertext blobs, strong ciphertext
@@ -40,13 +49,13 @@ evidence are required before any release claim.
   paginated (`limit` default 100, cap 200; non-negative `offset`) and returns only
   server-observable metadata. The uploader can still delete its own transfer
   with `X-Write-Token` regardless of the admin setting.
-- **Packaging/runtime**: local image `hoantrieu/file-transfer-exe:2.0.0-rc.5.0`
-  (built locally, unpublished), pinned single BusyBox runtime, UID/GID
+- **Packaging/runtime**: image `hoantrieu/file-transfer-exe:2.0.0-rc.5.1`,
+  pinned single BusyBox runtime, UID/GID
   `65532:65532`, `/data`, port 18080, read-only rootfs, `no-new-privileges`, all
   capabilities dropped, 256 MiB memory limit and 256 pids. Linux dashboard shows
   `e2ee-v1`, wire counters and fixed policy; compression ratio is shown on the
   sender only because the server stores ciphertext. Health reports version
-  `2.0.0-rc.5.0`.
+  `2.0.0-rc.5.1`.
 - **Checks**: release checks cover old-config detection, health/version, bounded
   runtime, old-volume refusal, encrypted traffic/storage/logs, restart persistence,
   disabled/bounded admin, Compose config and disposable local Docker. Large 10 GiB

@@ -9,7 +9,7 @@ A Matrix-pixel file transfer server with mandatory browser end-to-end encryption
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-39ff14?style=flat-square" alt="MIT license" /></a>
   <a href="go.mod"><img src="https://img.shields.io/badge/go-1.25-00ADD8?style=flat-square&amp;logo=go&amp;logoColor=white" alt="Go 1.25" /></a>
   <a href="docker-compose.yml"><img src="https://img.shields.io/badge/docker-compose-2496ED?style=flat-square&amp;logo=docker&amp;logoColor=white" alt="Docker Compose" /></a>
-  <a href="RELEASE_NOTES.md"><img src="https://img.shields.io/badge/release-v2.0.0--rc.5.0-39ff14?style=flat-square" alt="v2.0.0-rc.5.0 local candidate" /></a>
+  <a href="RELEASE_NOTES.md"><img src="https://img.shields.io/badge/release-v2.0.0--rc.5.1-39ff14?style=flat-square" alt="v2.0.0-rc.5.1 release candidate" /></a>
 </p>
 
 [Get started](#quick-start) · [See the interface](#screenshots) · [Configure](#configuration) · [Deploy to CasaOS](DEPLOY.md)
@@ -112,14 +112,14 @@ docker compose up -d --build
 ```
 
 Open **http://localhost:8080** (`localhost`/`127.0.0.1` loopback is a trusted
-secure context for local testing; LAN/remote access requires HTTPS). The rc.5.0
-candidate uses a **fresh
+secure context for local testing; LAN/remote access requires HTTPS). Keep your
+existing rc.5 volume for patch updates. A first rc.5 installation uses a **fresh
 `transfer_rc5_data` volume and refuses existing older databases**. Do not reuse a
 pre-rc.5/rc.4 volume: previous links and unfinished transfers are **not migrated**
 or supported, and rc.5 does not modify old volumes. Keep any rc.4 volume untouched;
 see the rollback note below.
 Copy `.env.example` to `.env` to change `PORT`, `PUBLIC_URL`, or lane capacity.
-For the unpublished **Linux/amd64** local candidate image and CasaOS instructions,
+For the **Linux/amd64** candidate image and CasaOS instructions,
 see [`docker-compose.casaos.yml`](docker-compose.casaos.yml) and [`DEPLOY.md`](DEPLOY.md).
 Other architectures can build from source until a multi-arch image is published.
 
@@ -135,7 +135,7 @@ volume separately before switching versions.
 ### Windows
 
 Download `TRANSFER-EXE-<version>-win64.zip` from [Releases](https://github.com/HoAnTrieu/file-share/releases) when published.
-The v2.0.0-rc.5.0 candidate is local and unpublished; rc.4.0 and older releases are
+The Docker release does not include a Windows archive. rc.4.0 and older releases are
 separate and are not upgraded in place. Use a fresh rc.5 data directory.
 
 - `install.bat` — administrator install to `%ProgramFiles%\TransferExe`, data in `%ProgramData%\TransferExe\data`, firewall rule, shortcuts.
@@ -314,7 +314,7 @@ tests/           Go + Python rc.5/Playwright and release checks
 docs/            README screenshots, specs, benchmark notes
 main.go          server entry point
 main_windows.go  Windows dashboard
-version.go       build version (default 2.0.0-rc.5.0)
+version.go       build version (default 2.0.0-rc.5.1)
 Dockerfile       multi-stage pinned BusyBox image
 docker-compose.yml
 ```

@@ -1,9 +1,7 @@
-# DEPLOY.md - Docker on Ubuntu Server (rc.5 local candidate)
+# DEPLOY.md - Docker on Ubuntu Server (rc.5 release candidate)
 
-**Local candidate only:** `2.0.0-rc.5.0` is not published to Docker Hub. Build it
-locally from the reviewed `release/2.0.0-rc.5` tree, keep it separate from the
-rc.4 volume, and do not deploy it to production until the release checks and
-large-transfer evidence are complete.
+**Test image:** `hoantrieu/file-transfer-exe:2.0.0-rc.5.1` (Linux/amd64).
+The 10 GiB CasaOS/Tunnel test is still pending for this version.
 
 ## 1. Install Docker
 
@@ -20,7 +18,13 @@ sudo usermod -aG docker $USER
 # log out and back in
 ```
 
-## 2. CasaOS on Ubuntu (rc.5 local build)
+## 2. CasaOS on Ubuntu
+
+**Upgrading from rc.5.0:** wait for active transfers to finish, stop the
+container and back up its data directory. Update only the image tag in the
+existing CasaOS app. Keep the rc.5 mount, hostname, ports and environment.
+Recreate the container, verify `/api/healthz`, then reload the sender and
+receiver pages to pick up the new scripts. Skip the first-install steps below.
 
 This repository's Dockerfile builds a Linux `amd64`/`arm64` image; the container
 listens on port 18080 and persists SQLite and encrypted blobs under `/data`. Check
@@ -63,12 +67,17 @@ database before modifying it**. Links, unfinished uploads and blobs are **not
 migrated**; rc.5 does not open rc.4 volumes for writes, create WAL/blobs in them,
 or upgrade them. Keep the rc.4 volume untouched.
 
-1. **rc.5.0 is a local development candidate, not a published tag.** Build on
-   the CasaOS host's Docker daemon from the reviewed rc.5 source:
+1. On Linux/amd64, pull the image on the host:
+
+   ```bash
+   docker pull hoantrieu/file-transfer-exe:2.0.0-rc.5.1
+   ```
+
+   Alternatively, build from source on the CasaOS host:
 
    ```bash
    cd /path/to/file-share
-   docker build --build-arg VERSION=2.0.0-rc.5.0 -t hoantrieu/file-transfer-exe:2.0.0-rc.5.0 .
+   docker build --build-arg VERSION=2.0.0-rc.5.1 -t hoantrieu/file-transfer-exe:2.0.0-rc.5.1 .
    ```
 
 2. In CasaOS choose **App Store → Custom Install → Import Compose** (wording may
@@ -96,8 +105,8 @@ or upgrade them. Keep the rc.4 volume untouched.
    ```
 
    The health response reports the exact version, for example
-   `{"status":"ok","version":"2.0.0-rc.5.0"}`. Verify it matches the image you
-   built. Loopback HTTP is only for local checks; browser transfers on LAN need
+   `{"status":"ok","version":"2.0.0-rc.5.1"}`. Verify it matches the image you
+   installed. Loopback HTTP is only for local checks; browser transfers on LAN need
    HTTPS.
 
    For a read-only live CLI dashboard from the Ubuntu host (including over SSH):
@@ -181,7 +190,7 @@ both volumes before switching image versions.
 
 ## 3. Publish to Docker Hub (run on your build computer)
 
-**Do not publish rc.5.0 from this local candidate.** Publishing is a separate,
+**Use a new tag for each release.** Publishing is a separate,
 deliberate release step after review and production evidence. Create a public
 Docker Hub repository named `file-transfer-exe` under your Docker Hub account,
 then sign in with `docker login` (use a scoped access token when possible; do not
@@ -232,13 +241,13 @@ The homelab/local compose files use container name `transfer-rc5`, a **fresh
 `transfer_rc5_data` volume**, non-root UID/GID `65532:65532`, read-only root
 filesystem, `no-new-privileges`, dropped capabilities, a 256 MB memory limit,
 256 pids, the binary healthcheck, and `restart: unless-stopped`. Pin the
-`2.0.0-rc.5.0` tag; a local build defaults to the same version.
+`2.0.0-rc.5.1` tag; a local build defaults to the same version.
 
 For local loopback testing, `http://localhost:8080` is a trusted secure context.
 For any other device/LAN, put an HTTPS reverse proxy or tunnel in front and open
 the HTTPS URL. Plain HTTP on LAN only shows instructions; it does not transfer.
 Set `PUBLIC_URL=https://files.example.com` in the compose environment when
-running behind a proxy so share links are correct.
+the proxy changes Host. Share links use the browser's origin.
 
 Both queue lanes default to one active transfer. Set `MAX_UPLOADS` and
 `MAX_DOWNLOADS` to `1`-`4` in the compose environment if the server has capacity
@@ -247,7 +256,7 @@ for more.
 The pinned BusyBox image runs as UID `65532` without a package manager. The
 container healthcheck executes `/transfer -healthcheck`, not `curl`/`wget`. The
 healthcheck verifies `/api/healthz`; the release check additionally asserts that
-the reported version is `2.0.0-rc.5.0`.
+the reported version is `2.0.0-rc.5.1`.
 
 Cleanup runs at container startup and every 30 minutes: expired transfers,
 incomplete uploads idle for 24 hours, orphan files, and old temp files. Uploads
@@ -397,7 +406,7 @@ to switch; rc.5 never modifies rc.4 storage.
 
 - Runs as non-root UID/GID 65532 with pinned BusyBox `/bin/sh` and no package manager.
 - Healthcheck: `GET /api/healthz` via `/transfer -healthcheck`; version is
-  reported as `2.0.0-rc.5.0` for this candidate.
+  reported as `2.0.0-rc.5.1` for this candidate.
 - `restart: unless-stopped`.
 - `ADMIN_TOKEN` empty disables admin APIs with HTTP 403; when set, use
   `Authorization: Bearer <token>`. `GET /api/admin/uploads` is bounded (default

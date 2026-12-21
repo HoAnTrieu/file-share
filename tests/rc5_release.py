@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Task 5 release checks for the local 2.0.0-rc.5.0 candidate.
+"""Release checks for the rc.5 candidate.
 
 Run from the repository root:
 
@@ -43,7 +43,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 ROOT = Path(__file__).resolve().parent.parent
-VERSION = "2.0.0-rc.5.0"
+VERSION = "2.0.0-rc.5.1"
 RC4_VERSION = "2.0.0-rc.4.0"
 OPEN = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -74,7 +74,7 @@ def read_text(rel: str | Path) -> str:
 def check_static(c: Checks) -> None:
     version_go = read_text("version.go")
     c.check(
-        re.search(r'var\s+version\s*=\s*"2\.0\.0-rc\.5\.0"', version_go) is not None,
+        re.search(rf'var\s+version\s*=\s*"{re.escape(VERSION)}"', version_go) is not None,
         f"version.go default must be {VERSION} (old dev/rc.4 configuration detected)",
     )
 
@@ -90,7 +90,7 @@ def check_static(c: Checks) -> None:
         "Dockerfile runtime must be the pinned BusyBox image",
     )
     c.check(
-        len(re.findall(r"(?m)^ARG VERSION=2\.0\.0-rc\.5\.0\s*$", dockerfile)) >= 2,
+        len(re.findall(rf"(?m)^ARG VERSION={re.escape(VERSION)}\s*$", dockerfile)) >= 2,
         f"Dockerfile build and runtime ARG VERSION defaults must be {VERSION}",
     )
     c.check(
