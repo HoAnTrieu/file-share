@@ -19,7 +19,7 @@ func TestTouchTransferFailureLogsSanitizedDebug(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv.st.Exec(`CREATE TRIGGER fail_touch BEFORE UPDATE ON transfers
+	execFixture(t, srv, `CREATE TRIGGER fail_touch BEFORE UPDATE ON transfers
 		BEGIN SELECT RAISE(ABORT,'touch-failed-secret'); END;`)
 
 	req := httptest.NewRequest("PUT", "/api/uploads/"+u.ID+"/parts/1", nil)

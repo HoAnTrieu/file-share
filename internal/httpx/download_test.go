@@ -142,7 +142,7 @@ func TestDownloadFailurePaths(t *testing.T) {
 		_, out := postUploadCount(t, ts, 1)
 		s := sessFrom(t, out)
 		uploadAndComplete(t, ts, s, record)
-		srv.st.Exec(`CREATE TRIGGER fail_download BEFORE UPDATE OF download_count ON transfers
+		execFixture(t, srv, `CREATE TRIGGER fail_download BEFORE UPDATE OF download_count ON transfers
 			BEGIN SELECT RAISE(ABORT,'download-fail'); END;`)
 		req := httptest.NewRequest("GET", "/api/downloads/"+s.id, nil)
 		w := httptest.NewRecorder()

@@ -8,6 +8,13 @@ import (
 	"time"
 )
 
+func execFixture(t *testing.T, st *Store, query string, args ...any) {
+	t.Helper()
+	if _, err := st.db.Exec(query, args...); err != nil {
+		t.Fatalf("SQL fixture: %v", err)
+	}
+}
+
 func TestRC5CleanupSnapshotDBFailurePreservesParts(t *testing.T) {
 	for _, mode := range []string{"query", "scan"} {
 		t.Run(mode, func(t *testing.T) {
@@ -30,12 +37,10 @@ func TestRC5CleanupSnapshotDBFailurePreservesParts(t *testing.T) {
 				t.Fatal(err)
 			}
 			// Break only the parts snapshot; transfers queries still work.
-			if mode == "query" {
-				st.Exec(`DROP TABLE transfer_parts`)
-			} else {
-				st.Exec(`DROP TABLE transfer_parts`)
-				st.Exec(`CREATE TABLE transfer_parts (path TEXT)`)
-				st.Exec(`INSERT INTO transfer_parts(path) VALUES (NULL)`)
+			execFixture(t, st, `DROP TABLE transfer_parts`)
+			if mode == "scan" {
+				execFixture(t, st, `CREATE TABLE transfer_parts (path TEXT)`)
+				execFixture(t, st, `INSERT INTO transfer_parts(path) VALUES (NULL)`)
 			}
 			if _, err := st.Cleanup(fixed); err == nil {
 				t.Fatalf("Cleanup hid metadata snapshot %s failure", mode)

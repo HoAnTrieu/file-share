@@ -133,7 +133,7 @@ func TestRC5PartLifecycleAndPathErrors(t *testing.T) {
 	if err := st.CompleteTransfer(u.ID, []byte("manifest"), int64(len(record1)), sha256Hex(record1)); !errors.Is(err, ErrConflict) {
 		t.Fatalf("second CompleteTransfer => %v", err)
 	}
-	st.Exec("UPDATE transfers SET download_limit=1 WHERE id=?", u.ID)
+	execFixture(t, st, "UPDATE transfers SET download_limit=1 WHERE id=?", u.ID)
 	if err := st.IncrementDownload(u.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -249,7 +249,7 @@ func TestRC5BlobRootAndDeleteGuards(t *testing.T) {
 		if err := st.CompleteTransfer(u.ID, []byte("manifest"), int64(len(record)), sha256Hex(record)); err != nil {
 			t.Fatal(err)
 		}
-		st.Exec("UPDATE transfer_parts SET path=? WHERE transfer_id=? AND part_no=1",
+		execFixture(t, st, "UPDATE transfer_parts SET path=? WHERE transfer_id=? AND part_no=1",
 			filepath.Join(t.TempDir(), "outside"), u.ID)
 		if _, _, err := st.ValidateReady(u.ID); err == nil {
 			t.Fatal("ValidateReady accepted tampered part path")

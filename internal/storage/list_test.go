@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-func TestRC5ListTransfersMetadataOnly(t *testing.T) {
+func TestRC5ListTransferSummariesMetadataOnly(t *testing.T) {
 	fixed := time.Now()
 	st, _ := newTestStore(t, fixed)
 	manifest := bytes.Repeat([]byte("m"), 256*1024)
@@ -24,26 +24,20 @@ func TestRC5ListTransfersMetadataOnly(t *testing.T) {
 	runtime.GC()
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
-	list, err := st.ListTransfers()
+	list, err := st.ListTransferSummaries(count, 0)
 	runtime.ReadMemStats(&after)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(list) != count {
-		t.Fatalf("ListTransfers returned %d rows, want %d", len(list), count)
+		t.Fatalf("got %d summaries, want %d", len(list), count)
 	}
 	for _, tr := range list {
-		if len(tr.Manifest) != 0 {
-			t.Fatalf("ListTransfers loaded manifest BLOB (%d bytes) for %s", len(tr.Manifest), tr.ID)
-		}
-		if tr.TokenHash != "" {
-			t.Fatalf("ListTransfers loaded token hash for %s", tr.ID)
-		}
-		if tr.Size != int64(MinRecordSize) || tr.ETag == "" {
+		if tr.ManifestSize != int64(len(manifest)) || tr.Size != int64(MinRecordSize) || tr.ETag == "" {
 			t.Fatalf("metadata fields missing: %+v", tr)
 		}
 	}
 	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 512*1024 {
-		t.Fatalf("ListTransfers allocated %d bytes; expected metadata-only projection", allocated)
+		t.Fatalf("summary query allocated %d bytes; expected metadata-only projection", allocated)
 	}
 }

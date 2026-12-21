@@ -155,7 +155,7 @@ func TestUploadPolicyReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	transfers, err := st.ListTransfers()
+	transfers, err := st.ListTransferSummaries(4, 0)
 	if err != nil || len(transfers) != 3 {
 		t.Fatalf("transfers: %v %v", transfers, err)
 	}

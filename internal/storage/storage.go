@@ -17,11 +17,10 @@ import (
 )
 
 const (
-	DefaultExpiryDays = 7
-	StaleUploadAge    = 24 * time.Hour
-	CleanupInterval   = 30 * time.Minute
-	FreeSpaceReserve  = int64(200 * 1024 * 1024)
-	schemaVersion     = "rc5-e2ee-v1"
+	StaleUploadAge   = 24 * time.Hour
+	CleanupInterval  = 30 * time.Minute
+	FreeSpaceReserve = int64(200 * 1024 * 1024)
+	schemaVersion    = "rc5-e2ee-v1"
 )
 
 var ErrInvalidExpiry = errors.New("expiryDays must be 1, 3 or 7")
@@ -205,6 +204,8 @@ func (s *Store) Close() error {
 	return err
 }
 
+// BlobDir builds a path string only. For filesystem operations use the
+// store's rooted methods; this string provides no confinement or validation.
 func (s *Store) BlobDir(id string) string { return filepath.Join(s.dir, "blobs", id) }
 
 func (s *Store) NewID() string {
@@ -614,8 +615,4 @@ func (s *Store) cleanupOrphans(now time.Time, res *CleanupResult, lockFor func(s
 
 func normalizedPartPath(p string) string {
 	return filepath.Clean(filepath.FromSlash(strings.ReplaceAll(p, "\\", "/")))
-}
-
-func (s *Store) Exec(q string, args ...any) {
-	s.db.Exec(q, args...)
 }

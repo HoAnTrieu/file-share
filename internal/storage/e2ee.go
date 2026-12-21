@@ -606,46 +606,6 @@ type TransferSummary struct {
 	DownloadLimit   int64
 }
 
-func scanTransferMetadata(scan func(...any) error) (*Transfer, error) {
-	t := &Transfer{}
-	var manifestSize, size sql.NullInt64
-	var etag sql.NullString
-	if err := scan(&t.ID, &t.CompressionMode, &t.Count, &t.ExpiryDays,
-		&t.CreatedAt, &t.UpdatedAt, &t.ExpiresAt, &t.Status,
-		&manifestSize, &size, &etag, &t.DownloadCount, &t.DownloadLimit); err != nil {
-		return nil, err
-	}
-	if manifestSize.Valid {
-		t.ManifestSize = manifestSize.Int64
-	}
-	if size.Valid {
-		t.Size = size.Int64
-	}
-	if etag.Valid {
-		t.ETag = etag.String
-	}
-	return t, nil
-}
-
-// ListTransfers returns metadata-only transfer rows (Manifest and TokenHash are
-// intentionally zero). Callers needing the manifest must use GetTransfer.
-func (s *Store) ListTransfers() ([]Transfer, error) {
-	rows, err := s.db.Query(`SELECT ` + transferMetaColumns + ` FROM transfers ORDER BY created_at DESC, id DESC`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []Transfer
-	for rows.Next() {
-		t, err := scanTransferMetadata(rows.Scan)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, *t)
-	}
-	return out, rows.Err()
-}
-
 // ListTransferSummaries returns a metadata-only window ordered newest first.
 // limit defaults to DefaultTransferListLimit and is capped at
 // MaxTransferListLimit; negative offsets are treated as zero.
@@ -689,7 +649,8 @@ func (s *Store) ListTransferSummaries(limit, offset int) ([]TransferSummary, err
 	return out, rows.Err()
 }
 
-// PartPath returns the canonical immutable blob path for a part.
+// PartPath builds the canonical path for metadata and comparisons only.
+// Use OpenPart and CommitPartTemp for rooted filesystem access.
 func (s *Store) PartPath(transferID string, partNo int) string {
 	return filepath.Join(s.BlobDir(transferID), partFileName(partNo))
 }

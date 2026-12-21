@@ -127,8 +127,6 @@ func main() {
 		AdminToken:         *adminToken,
 		ShortExpirySeconds: *shortExpiry,
 		ChunkSize:          4 * 1024 * 1024,
-		MaxUploadSize:      10 * 1024 * 1024 * 1024,
-		DefaultExpiryDays:  7,
 		TrustProxy:         os.Getenv("TRUST_PROXY") == "1",
 		MaxUploads:         config.EnvInt("MAX_UPLOADS", 1, 1, 4),
 		MaxDownloads:       config.EnvInt("MAX_DOWNLOADS", 1, 1, 4),

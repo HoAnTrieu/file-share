@@ -421,7 +421,7 @@ func TestRC5API(t *testing.T) {
 		defer ts.Close()
 		record := rc5Record(64, 2)
 		s, _ := rc5UploadOne(t, ts.URL, record, []byte("manifest"))
-		srv.st.Exec("UPDATE transfers SET expires_at=1 WHERE id=?", s.UploadID)
+		execFixture(t, srv, "UPDATE transfers SET expires_at=1 WHERE id=?", s.UploadID)
 		resp := rc5Do(t, "GET", ts.URL+"/api/downloads/"+s.UploadID+"?info=1", nil, nil)
 		resp.Body.Close()
 		if resp.StatusCode != 410 {
@@ -429,7 +429,7 @@ func TestRC5API(t *testing.T) {
 		}
 		// Recreate expired uploading state to check status/manifest paths too.
 		_, s2 := rc5CreateHTTP(t, ts.URL, 1, 7)
-		srv.st.Exec("UPDATE transfers SET expires_at=1 WHERE id=?", s2.UploadID)
+		execFixture(t, srv, "UPDATE transfers SET expires_at=1 WHERE id=?", s2.UploadID)
 		req := httptest.NewRequest("GET", "/api/uploads/"+s2.UploadID, nil)
 		req.Header.Set("X-Write-Token", s2.WriteToken)
 		w := httptest.NewRecorder()
@@ -589,7 +589,7 @@ func TestRC5Resume(t *testing.T) {
 		s, _ := rc5UploadOne(t, ts.URL, record, manifest)
 		url := ts.URL + "/api/downloads/" + s.UploadID
 		etag := etagFor(record)
-		srv.st.Exec("UPDATE transfers SET download_limit=2 WHERE id=?", s.UploadID)
+		execFixture(t, srv, "UPDATE transfers SET download_limit=2 WHERE id=?", s.UploadID)
 
 		// Single resume session does not consume extra quota.
 		resp := rc5Do(t, "GET", url, nil, map[string]string{"X-Download-Resume": "new"})

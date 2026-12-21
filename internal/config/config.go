@@ -12,8 +12,6 @@ type Config struct {
 	AdminToken         string
 	ShortExpirySeconds int
 	ChunkSize          int
-	MaxUploadSize      int64
-	DefaultExpiryDays  int
 	// TrustProxy lets the rate limiter use X-Forwarded-For / X-Real-IP.
 	// Only enable when the server sits behind a proxy you control.
 	TrustProxy bool

@@ -3,12 +3,14 @@ package httpx
 import (
 	"bytes"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -20,6 +22,18 @@ import (
 	"transfer/internal/status"
 	"transfer/internal/storage"
 )
+
+func execFixture(t *testing.T, srv *Server, query string, args ...any) {
+	t.Helper()
+	db, err := sql.Open("sqlite", filepath.Join(srv.cfg.DataDir, "meta.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(query, args...); err != nil {
+		t.Fatalf("SQL fixture: %v", err)
+	}
+}
 
 func newTestServer(t *testing.T) (*Server, string) {
 	return newTestServerCaps(t, 4, 4)
@@ -33,7 +47,7 @@ func newTestServerCaps(t *testing.T, up, down int) (*Server, string) {
 		t.Fatal(err)
 	}
 	cfg := config.Config{
-		DataDir: dir, ChunkSize: 4 * 1024 * 1024, MaxUploadSize: 1 << 30,
+		DataDir: dir, ChunkSize: 4 * 1024 * 1024,
 		ShortExpirySeconds: 0, MaxUploads: up, MaxDownloads: down,
 	}
 	srv := New(cfg, st, fstest.MapFS{}, nil)
@@ -552,7 +566,7 @@ func TestStalledPartRechecksUpload(t *testing.T) {
 				srv.deleteUpload(dw, dreq, u.ID)
 				want = 404
 			case "expired":
-				srv.st.Exec("UPDATE transfers SET expires_at=1 WHERE id=?", u.ID)
+				execFixture(t, srv, "UPDATE transfers SET expires_at=1 WHERE id=?", u.ID)
 				want = 410
 			case "cancelled ticket":
 				srv.q.CancelTransfer(u.ID)
@@ -659,7 +673,7 @@ func TestCreateUploadBodyLimit(t *testing.T) {
 	if w.Code != 400 {
 		t.Fatalf("oversized create body status %d", w.Code)
 	}
-	list, err := srv.st.ListTransfers()
+	list, err := srv.st.ListTransferSummaries(1, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -990,7 +1004,7 @@ func TestFullDownloadReleasesSlot(t *testing.T) {
 	if resp2.StatusCode != 200 || !bytes.Equal(body2, data) {
 		t.Fatalf("second download should be active immediately: status=%d body=%q", resp2.StatusCode, body2)
 	}
-	srv.st.Exec("UPDATE transfers SET download_limit=3 WHERE id=?", s.id)
+	execFixture(t, srv, "UPDATE transfers SET download_limit=3 WHERE id=?", s.id)
 	get := func(token, offset string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest("GET", "/api/downloads/"+s.id, nil)
 		req.Header.Set("X-Download-Resume", token)
