@@ -168,7 +168,7 @@
   - runs Chromium with the CA/SPKI trust setup and verifies upload, link origin,
     QR presence, download and SHA-256.
 
-- [ ] **Step 2: Run the integration check and verify RED**
+- [x] **Step 2: Run the integration check and verify RED**
 
   Run:
 
@@ -178,7 +178,7 @@
 
   Expected: it fails before Windows integration because HTTPS is not available in the EXE.
 
-- [ ] **Step 3: Implement packaging and documentation**
+- [x] **Step 3: Implement packaging and documentation**
 
   Add `LAN_HTTPS_URL` to Windows build/run documentation, explain Windows
   Private-network firewall setup, export only `ca.crt`, verify its SHA-256, and
@@ -186,7 +186,7 @@
   documented. Update `build.bat` to accept the rc.5.2 version consistently
   without changing the default development workflow.
 
-- [ ] **Step 4: Run the complete verification**
+- [x] **Step 4: Run the complete verification**
 
   Run:
 
@@ -204,7 +204,7 @@
   Expected: all commands exit 0; the Windows integration reports matching
   SHA-256 and the release checks report `RC5 RELEASE CHECKS OK`.
 
-- [ ] **Step 5: Build and inspect the EXE**
+- [x] **Step 5: Build and inspect the EXE**
 
   ```powershell
   $env:VERSION="2.0.0-rc.5.2"
@@ -216,7 +216,7 @@
   Verify `GOOS=windows`, `GOARCH=amd64`, `CGO_ENABLED=0`, and the reported
   health version `2.0.0-rc.5.2`.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
   ```powershell
   git add tests/rc5_lan_https_windows.py tests/rc5_release.py README.md DEPLOY.md RELEASE_NOTES.md build.bat
