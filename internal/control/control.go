@@ -136,15 +136,6 @@ func (c *Controller) Addr() string {
 	return c.addr
 }
 
-func (c *Controller) ListenAddr() string {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.ln != nil {
-		return c.ln.Addr().String()
-	}
-	return ""
-}
-
 func (c *Controller) Running() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()

@@ -191,7 +191,7 @@ func TestRC5BlobRootAndDeleteGuards(t *testing.T) {
 		if err := os.WriteFile(part, []byte("data"), 0600); err != nil {
 			t.Fatal(err)
 		}
-		nested := filepath.Join(st.BlobDir(u.ID), "nested")
+		nested := filepath.Join(st.blobDir(u.ID), "nested")
 		if err := os.MkdirAll(nested, 0755); err != nil {
 			t.Fatal(err)
 		}
@@ -204,7 +204,7 @@ func TestRC5BlobRootAndDeleteGuards(t *testing.T) {
 		if _, err := st.GetTransfer(u.ID); !errors.Is(err, ErrNotFound) {
 			t.Fatalf("deleted transfer metadata remains: %v", err)
 		}
-		if _, err := os.Stat(st.BlobDir(u.ID)); !os.IsNotExist(err) {
+		if _, err := os.Stat(st.blobDir(u.ID)); !os.IsNotExist(err) {
 			t.Fatalf("blob dir remains: %v", err)
 		}
 

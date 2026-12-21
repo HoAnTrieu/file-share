@@ -406,20 +406,6 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	json.NewEncoder(w).Encode(v)
 }
 
-func max64(a, b int64) int64 {
-	if a > b {
-		return a
-	}
-	return b
-}
-
-func min64(a, b int64) int64 {
-	if a < b {
-		return a
-	}
-	return b
-}
-
 // parseSingleRange accepts exactly one HTTP byte range. Invalid or unsupported
 // range syntax is rejected instead of silently returning the wrong bytes.
 func parseSingleRange(value string, size int64) (start, end int64, ranged, valid bool) {

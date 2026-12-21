@@ -113,9 +113,6 @@ func TestCommittedCompressionMetrics(t *testing.T) {
 		t.Fatalf("replay: %d", code)
 	}
 	snap := srv.tracker.Snapshot()
-	if snap.Stored.RawParts != 0 || snap.Stored.GzipParts != 0 || snap.Stored.StoredBytes != 0 {
-		t.Fatalf("server claimed plaintext compression stats: %+v", snap.Stored)
-	}
 	if snap.Metrics.UploadWire != int64(2*len(record)) {
 		t.Fatalf("upload wire bytes = %d, want %d", snap.Metrics.UploadWire, 2*len(record))
 	}

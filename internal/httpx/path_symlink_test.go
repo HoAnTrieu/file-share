@@ -103,11 +103,12 @@ func TestRC5HTTPPathSymlink(t *testing.T) {
 		defer ts.Close()
 		_, out := postUploadCount(t, ts, 1)
 		s := sessFrom(t, out)
-		if err := os.RemoveAll(srv.st.BlobDir(s.id)); err != nil {
+		blobDir := filepath.Dir(srv.st.PartPath(s.id, 1))
+		if err := os.RemoveAll(blobDir); err != nil {
 			t.Fatal(err)
 		}
 		outsideDir := t.TempDir()
-		if err := os.Symlink(outsideDir, srv.st.BlobDir(s.id)); err != nil {
+		if err := os.Symlink(outsideDir, blobDir); err != nil {
 			t.Skipf("symlink failed: %v", err)
 		}
 		if code := putRecord(t, ts.URL, s, 1, record); code < 400 {

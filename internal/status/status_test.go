@@ -5,17 +5,6 @@ import (
 	"time"
 )
 
-func TestStoredStats(t *testing.T) {
-	tr := New()
-	tr.SetCompressionMode("auto")
-	tr.RecordStored(CompressionStats{RawParts: 1, OriginalBytes: 15, StoredBytes: 15})
-	tr.RecordStored(CompressionStats{GzipParts: 1, OriginalBytes: 100, StoredBytes: 40})
-	snap := tr.Snapshot()
-	if snap.CompressionMode != "auto" || snap.Stored != (CompressionStats{RawParts: 1, GzipParts: 1, OriginalBytes: 115, StoredBytes: 55}) {
-		t.Fatalf("%+v", snap)
-	}
-}
-
 func TestLogBufferTrimsToTen(t *testing.T) {
 	tr := New()
 	for i := 0; i < 25; i++ {

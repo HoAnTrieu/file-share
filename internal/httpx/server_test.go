@@ -511,7 +511,7 @@ func TestConcurrentPartPublication(t *testing.T) {
 			if got := srv.st.StoredBytes(u.ID); got != tc.wantBytes {
 				t.Fatalf("published %d bytes, want %d", got, tc.wantBytes)
 			}
-			files, err := os.ReadDir(srv.st.BlobDir(u.ID))
+			files, err := os.ReadDir(filepath.Dir(srv.st.PartPath(u.ID, 1)))
 			if err != nil || len(files) != tc.wantFiles {
 				t.Fatalf("unexpected files after publication: %v %v", files, err)
 			}

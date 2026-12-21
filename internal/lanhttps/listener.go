@@ -97,33 +97,20 @@ func (l *Listener) Shutdown(ctx context.Context) error {
 	})
 	select {
 	case <-l.closed:
-		l.mu.Lock()
-		serveErr := l.err
-		l.mu.Unlock()
-		if errors.Is(serveErr, http.ErrServerClosed) {
-			return shutdownErr
-		}
-		if shutdownErr != nil {
-			return shutdownErr
-		}
-		return serveErr
 	case <-l.done:
-		l.mu.Lock()
-		serveErr := l.err
-		l.mu.Unlock()
-		if errors.Is(serveErr, http.ErrServerClosed) {
-			return shutdownErr
-		}
-		if shutdownErr != nil {
-			return shutdownErr
-		}
-		return serveErr
 	case <-ctx.Done():
 		if shutdownErr != nil {
 			return shutdownErr
 		}
 		return ctx.Err()
 	}
+	l.mu.Lock()
+	serveErr := l.err
+	l.mu.Unlock()
+	if errors.Is(serveErr, http.ErrServerClosed) || shutdownErr != nil {
+		return shutdownErr
+	}
+	return serveErr
 }
 
 func (l *Listener) Port() int {

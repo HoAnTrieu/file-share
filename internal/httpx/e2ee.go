@@ -435,8 +435,7 @@ func (s *Server) uploadPart(w http.ResponseWriter, r *http.Request, id string, p
 		m := status.Metrics{
 			WriteNS:        disk.elapsed.Nanoseconds(),
 			ReceiveNS:      body.elapsed.Nanoseconds(),
-			UploadWire:     written,
-			UploadOriginal: 0,
+			UploadWire: written,
 		}
 		if r.Header.Get("X-Transfer-Retry") == "1" {
 			m.Retries++

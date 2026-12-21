@@ -60,11 +60,11 @@ func TestRC5PathSymlinks(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.RemoveAll(st.BlobDir(u.ID)); err != nil {
+		if err := os.RemoveAll(st.blobDir(u.ID)); err != nil {
 			t.Fatal(err)
 		}
 		outsideDir := t.TempDir()
-		requireSymlink(t, outsideDir, st.BlobDir(u.ID))
+		requireSymlink(t, outsideDir, st.blobDir(u.ID))
 		if f, _, err := st.CreatePartTemp(u.ID); err == nil {
 			f.Close()
 			t.Fatal("CreatePartTemp wrote through a transfer directory symlink")

@@ -76,14 +76,6 @@ func hashToken(token string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func normalizeCompressionMode(mode string) string {
-	switch mode {
-	case "auto", "force":
-		return mode
-	default:
-		return "off"
-	}
-}
 
 func (s *Store) CreateTransfer(count, expiryDays int, mode string) (*Transfer, string, error) {
 	return s.CreateTransferWithID(s.NewID(), count, expiryDays, mode)
@@ -110,7 +102,11 @@ func (s *Store) CreateTransferWithID(id string, count, expiryDays int, mode stri
 	} else {
 		expires = now + int64(expiryDays)*24*3600
 	}
-	mode = normalizeCompressionMode(mode)
+	switch mode {
+	case "auto", "force":
+	default:
+		mode = "off"
+	}
 	t := &Transfer{
 		ID:              id,
 		TokenHash:       hashToken(token),
@@ -652,5 +648,5 @@ func (s *Store) ListTransferSummaries(limit, offset int) ([]TransferSummary, err
 // PartPath builds the canonical path for metadata and comparisons only.
 // Use OpenPart and CommitPartTemp for rooted filesystem access.
 func (s *Store) PartPath(transferID string, partNo int) string {
-	return filepath.Join(s.BlobDir(transferID), partFileName(partNo))
+	return filepath.Join(s.blobDir(transferID), partFileName(partNo))
 }

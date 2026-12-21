@@ -204,9 +204,9 @@ func (s *Store) Close() error {
 	return err
 }
 
-// BlobDir builds a path string only. For filesystem operations use the
+// blobDir builds a path string only. For filesystem operations use the
 // store's rooted methods; this string provides no confinement or validation.
-func (s *Store) BlobDir(id string) string { return filepath.Join(s.dir, "blobs", id) }
+func (s *Store) blobDir(id string) string { return filepath.Join(s.dir, "blobs", id) }
 
 func (s *Store) NewID() string {
 	b := make([]byte, 16)

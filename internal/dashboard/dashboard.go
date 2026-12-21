@@ -24,9 +24,9 @@ import (
 	"transfer/internal/status"
 )
 
-const SocketName = "dashboard.sock"
+const socketName = "dashboard.sock"
 
-func SocketPath(dataDir string) string { return filepath.Join(dataDir, SocketName) }
+func SocketPath(dataDir string) string { return filepath.Join(dataDir, socketName) }
 
 // Serve creates a private Unix socket. An existing live socket is never
 // replaced: that would hide a second running server using the same data dir.

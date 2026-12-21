@@ -88,7 +88,7 @@ func TestRC5Storage(t *testing.T) {
 			t.Fatal("write token check failed")
 		}
 		record := bytes.Repeat([]byte("ciphertext-record"), 8)
-		partPath := filepath.Join(st.BlobDir(tr.ID), "part-000001")
+		partPath := filepath.Join(st.blobDir(tr.ID), "part-000001")
 		if err := os.WriteFile(partPath, record, 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -135,7 +135,7 @@ func TestRC5Storage(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		orphan := filepath.Join(st.BlobDir(u2.ID), "part-000001")
+		orphan := filepath.Join(st.blobDir(u2.ID), "part-000001")
 		if err := os.WriteFile(orphan, record, 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -160,7 +160,7 @@ func TestRC5Storage(t *testing.T) {
 		if _, err := st.GetTransfer(tr.ID); err != ErrNotFound {
 			t.Fatalf("expired corrupt transfer still present: %v", err)
 		}
-		if _, err := os.Stat(st.BlobDir(tr.ID)); !os.IsNotExist(err) {
+		if _, err := os.Stat(st.blobDir(tr.ID)); !os.IsNotExist(err) {
 			t.Fatalf("expired blob directory still present: %v", err)
 		}
 	})

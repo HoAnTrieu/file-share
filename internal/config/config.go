@@ -23,8 +23,8 @@ type Config struct {
 }
 
 // CompressionMode defaults to auto only when COMPRESS wasn't supplied.
-func CompressionMode(value string, set bool) string {
-	if !set {
+func CompressionMode(value string, wasSet bool) string {
+	if !wasSet {
 		return "auto"
 	}
 	if value == "auto" || value == "force" {

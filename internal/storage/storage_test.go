@@ -117,7 +117,7 @@ func TestCleanupRemovesExpiredStaleAndOrphans(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(orphanDir, "part-000001"), make([]byte, 50), 0644); err != nil {
 		t.Fatal(err)
 	}
-	junk := filepath.Join(st.BlobDir(active.ID), "junk.bin")
+	junk := filepath.Join(st.blobDir(active.ID), "junk.bin")
 	if err := os.WriteFile(junk, make([]byte, 25), 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -138,7 +138,7 @@ func TestCleanupRemovesExpiredStaleAndOrphans(t *testing.T) {
 		if _, err := st.GetTransfer(id); !errors.Is(err, ErrNotFound) {
 			t.Fatalf("deleted transfer %s still in metadata: %v", id, err)
 		}
-		if _, err := os.Stat(st.BlobDir(id)); !os.IsNotExist(err) {
+		if _, err := os.Stat(st.blobDir(id)); !os.IsNotExist(err) {
 			t.Fatalf("deleted transfer %s still has files", id)
 		}
 	}

@@ -16,9 +16,6 @@ import (
 func TestRenderEncryptedDashboard(t *testing.T) {
 	snap := status.Snapshot{
 		CompressionMode: "force",
-		Stored: status.CompressionStats{
-			GzipParts: 1, OriginalBytes: 10, StoredBytes: 30,
-		},
 	}
 	got := Render(snap, false)
 	for _, want := range []string{"e2ee-v1", "policy=force", "compression ratio shown on sender only"} {

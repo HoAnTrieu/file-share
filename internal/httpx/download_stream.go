@@ -103,8 +103,6 @@ func (s *Server) streamDownload(w http.ResponseWriter, r *http.Request, target *
 	statusCode := 200
 	if spec.ranged {
 		statusCode = 206
-	}
-	if spec.ranged {
 		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", spec.start, spec.end, target.u.Size))
 	}
 	w.WriteHeader(statusCode)
@@ -131,8 +129,8 @@ func (s *Server) writeEncryptedRange(ctx context.Context, w io.Writer, parts []s
 		partStart := pos
 		partEnd := pos + p.StoredSize - 1
 		pos += p.StoredSize
-		lo := max64(partStart, start)
-		hi := min64(partEnd, end)
+		lo := max(partStart, start)
+		hi := min(partEnd, end)
 		if lo > hi {
 			continue
 		}

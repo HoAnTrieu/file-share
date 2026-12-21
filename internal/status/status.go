@@ -7,23 +7,14 @@ import (
 
 // Metrics contains aggregate counters only, never per-transfer identifiers.
 type Metrics struct {
-	ReceiveNS, SendNS, UploadTimeouts                          int64
-	UploadOriginal, UploadWire, DownloadOriginal, DownloadWire int64
-	QueueNS, WriteNS, VerifyNS, CleanupNS                      int64
-	Retries, Interrupted, Cleanups                             int64
-}
-
-// CompressionStats counts published parts, not bytes in failed or duplicate requests.
-type CompressionStats struct {
-	RawParts      int64 `json:"rawParts"`
-	GzipParts     int64 `json:"gzipParts"`
-	OriginalBytes int64 `json:"originalBytes"`
-	StoredBytes   int64 `json:"storedBytes"`
+	ReceiveNS, SendNS, UploadTimeouts    int64
+	UploadWire, DownloadWire             int64
+	QueueNS, WriteNS, VerifyNS, CleanupNS int64
+	Retries, Interrupted, Cleanups       int64
 }
 
 type Snapshot struct {
 	CompressionMode              string
-	Stored                       CompressionStats
 	Metrics                      Metrics
 	HeapBytes                    uint64
 	DBBytes, WALBytes, UptimeSec int64
@@ -47,7 +38,6 @@ type Snapshot struct {
 
 type Tracker struct {
 	compressionMode  string
-	stored           CompressionStats
 	metrics          Metrics
 	started          time.Time
 	mu               sync.Mutex
@@ -81,27 +71,13 @@ func (t *Tracker) SetCompressionMode(mode string) {
 	t.compressionMode = mode
 }
 
-func (t *Tracker) RecordStored(s CompressionStats) {
-	if t == nil {
-		return
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.stored.RawParts += s.RawParts
-	t.stored.GzipParts += s.GzipParts
-	t.stored.OriginalBytes += s.OriginalBytes
-	t.stored.StoredBytes += s.StoredBytes
-}
-
 func (t *Tracker) Record(m Metrics) {
 	if t == nil {
 		return
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.metrics.UploadOriginal += m.UploadOriginal
 	t.metrics.UploadWire += m.UploadWire
-	t.metrics.DownloadOriginal += m.DownloadOriginal
 	t.metrics.DownloadWire += m.DownloadWire
 	t.metrics.WriteNS += m.WriteNS
 	t.metrics.ReceiveNS += m.ReceiveNS
@@ -240,7 +216,7 @@ func (t *Tracker) Snapshot() Snapshot {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return Snapshot{
-		CompressionMode: t.compressionMode, Stored: t.stored,
+		CompressionMode: t.compressionMode,
 		Metrics: t.metrics, UptimeSec: int64(time.Since(t.started).Seconds()),
 		ServerRunning:    t.ServerRunning,
 		ServerError:      t.ServerError,
