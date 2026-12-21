@@ -1302,7 +1302,14 @@ async def test_success_file_access_writes_verified_content(browser, fixture):
     tr = fixture.make_transfer(name="safe report.bin", data=original)
     ctx, page, logs, errors = await open_opfs_page(browser, fixture, tr, old_content=b"OLD CONTENT")
     try:
+        assert await page.is_visible("#digestValue")
+        assert await page.inner_text("#digestValue") == hashlib.sha256(original).hexdigest()
+        assert await page.inner_text("#digestStatus") == "EXPECTED SHA-256"
+        await page.evaluate("() => { navigator.clipboard.writeText = async text => { window.copied = text; }; }")
+        await page.click("#copyDigest")
+        assert await page.evaluate("window.copied") == tr.manifest["sha256"]
         await run_opfs_download(page)
+        assert await page.inner_text("#digestStatus") == "SHA-256 MATCHED"
         assert "SAVED" in (await page.locator("#toast").text_content()), await page.locator("#toast").text_content()
         saved = await opfs_read(page)
         assert saved == original, (len(saved), len(original))
@@ -1334,6 +1341,11 @@ async def test_success_file_access_writes_verified_content(browser, fixture):
         assert no_csp_console(logs), logs
         state = await collect_page_state(page)
         assert_no_secret_leak(fixture, tr.secret, logs, errors, state)
+        await page.evaluate("""() => {
+            window.showSaveFilePicker = async () => { throw new DOMException("cancel", "AbortError"); };
+        }""")
+        await run_opfs_download(page)
+        assert await page.inner_text("#digestStatus") == "EXPECTED SHA-256"
     finally:
         await ctx.close()
     print("ok File System Access stream: full verify before close, old file replaced, no leaks")
@@ -1555,6 +1567,7 @@ async def test_bad_hash_and_write_error_abort(browser, fixture):
         assert harness["writeCalls"] >= 1, "test did not reach writing before abort"
         assert harness["events"][-1] == "abort", harness
         assert await opfs_read(page) == old2
+        assert await page.inner_text("#digestStatus") == "EXPECTED SHA-256"
         assert not errors, errors
     finally:
         await ctx.close()
@@ -1574,6 +1587,7 @@ async def test_bad_hash_and_write_error_abort(browser, fixture):
         assert harness["closed"] == 0 and harness["aborted"] == 1, harness
         assert harness["writeCalls"] == 1
         assert await opfs_read(page) == old3
+        assert await page.inner_text("#digestStatus") == "EXPECTED SHA-256"
         assert not errors, errors
     finally:
         await ctx.close()

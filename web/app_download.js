@@ -335,6 +335,7 @@ function validateManifest(manifest, info, expectedId) {
 function renderReady(info, manifest) {
   $("infoPanel").style.display = "";
   $("statusLine").textContent = "Ready to download.";
+  RC5.showDigest(manifest.sha256);
   const area = $("downloadArea");
   area.textContent = "";
   const panel = document.createElement("div");
@@ -908,6 +909,7 @@ async function startDownload() {
   if (!btn || btn.disabled) return;
   downloadBusy = true;
   btn.disabled = true;
+  $("digestStatus").textContent = "EXPECTED SHA-256";
   setDownloadState("downloading");
   let writable = null;
   let mode = "blob";
@@ -969,6 +971,7 @@ async function startDownload() {
     activeQueueTicket = null;
     btn.disabled = false;
     setDownloadState("done");
+    $("digestStatus").textContent = "SHA-256 MATCHED";
   } catch (e) {
     if (writable) {
       try { await writable.abort(); } catch (e2) {}
