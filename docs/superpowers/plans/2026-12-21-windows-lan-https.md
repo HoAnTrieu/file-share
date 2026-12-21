@@ -32,6 +32,7 @@
 ### Task 1: Define Windows listener lifecycle with failing tests
 
 **Files:**
+- Create: `internal/lanhttps/listener.go`
 - Create: `internal/lanhttps/windows_test.go`
 - Modify: `main_windows.go`
 - Test: `internal/lanhttps/windows_test.go`
@@ -60,7 +61,7 @@
 
 - [ ] **Step 3: Implement the minimal Windows lifecycle**
 
-  In `main_windows.go`, add a Windows-only lifecycle type or functions that:
+  Add a listener lifecycle to `internal/lanhttps` and integrate it in `main_windows.go`:
   - parse `LAN_HTTPS_URL` before storage initialization;
   - create `tls.Config` only when enabled;
   - bind a separate TCP listener on the configured port;
@@ -84,7 +85,7 @@
 - [ ] **Step 5: Commit**
 
   ```powershell
-  git add internal/lanhttps/windows_test.go main_windows.go
+  git add internal/lanhttps/listener.go internal/lanhttps/windows_test.go main_windows.go
   git commit -m "feat: integrate LAN HTTPS listener into Windows EXE"
   ```
 

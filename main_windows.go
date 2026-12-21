@@ -3,13 +3,16 @@
 package main
 
 import (
+	"context"
 	"embed"
 	"flag"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"gioui.org/app"
@@ -18,6 +21,7 @@ import (
 	"transfer/internal/control"
 	"transfer/internal/gui"
 	"transfer/internal/httpx"
+	"transfer/internal/lanhttps"
 	"transfer/internal/portcfg"
 	"transfer/internal/status"
 	"transfer/internal/storage"
@@ -104,10 +108,47 @@ func main() {
 	srv := httpx.New(cfg, st, webFS, tracker)
 	ctl := control.New(cfg.Listen, srv.Handler(), tracker, srv.RunCleanup)
 	_ = ctl.Start()
+	lanURL := os.Getenv("LAN_HTTPS_URL")
+	var lanMu sync.Mutex
+	var lanListener *lanhttps.Listener
+	startLAN := func() error {
+		lanMu.Lock()
+		defer lanMu.Unlock()
+		if lanListener != nil || lanURL == "" {
+			return nil
+		}
+		l, err := lanhttps.Start(cfg.DataDir, lanURL, srv.Handler())
+		if err != nil {
+			return err
+		}
+		lanListener = l
+		return nil
+	}
+	stopLAN := func() error {
+		lanMu.Lock()
+		defer lanMu.Unlock()
+		if lanListener == nil {
+			return nil
+		}
+		if err := lanListener.Shutdown(context.Background()); err != nil {
+			return err
+		}
+		lanListener = nil
+		return nil
+	}
+	getLAN := func() *lanhttps.Listener {
+		lanMu.Lock()
+		defer lanMu.Unlock()
+		return lanListener
+	}
+	if err := startLAN(); err != nil {
+		tracker.SetServer(ctl.Running(), fmt.Errorf("LAN HTTPS unavailable"))
+		tracker.Log("error: LAN HTTPS unavailable; check LAN_HTTPS_URL, port and CA files")
+	}
 
 	if ctl.Running() {
 		p := ctl.Port()
-		tracker.SetURLs(urlsForPort(cfg.BaseURL, p))
+		tracker.SetURLs(urlsForPortWithLAN(cfg.BaseURL, p, getLAN()))
 		logShare(tracker, p)
 	}
 
@@ -148,19 +189,29 @@ func main() {
 			if err := portcfg.Save(portFile, p); err != nil {
 				tracker.Log("error: save port: " + err.Error())
 			}
-			tracker.SetURLs(urlsForPort(cfg.BaseURL, p))
+			tracker.SetURLs(urlsForPortWithLAN(cfg.BaseURL, p, getLAN()))
 			logShare(tracker, p)
 			return nil
 		},
 		Restart: func() error {
+			if err := stopLAN(); err != nil {
+				return err
+			}
 			if err := ctl.Restart(); err != nil {
+				_ = startLAN()
 				return err
 			}
 			srv.ResetQueue()
+			if err := startLAN(); err != nil {
+				tracker.SetServer(ctl.Running(), fmt.Errorf("LAN HTTPS unavailable"))
+				tracker.Log("error: LAN HTTPS unavailable; check LAN_HTTPS_URL, port and CA files")
+			}
+			tracker.SetURLs(urlsForPortWithLAN(cfg.BaseURL, ctl.Port(), getLAN()))
 			return nil
 		},
 		Cleanup: func() (storage.CleanupResult, error) { return ctl.Cleanup() },
 	}, func() {
+		_ = stopLAN()
 		ctl.Stop()
 		st.Close()
 		os.Exit(0)
@@ -178,6 +229,14 @@ func urlsForPort(baseURL string, port int) []string {
 		urls = append(urls, "http://"+ip+suffix)
 	}
 	urls = append(urls, "http://localhost"+suffix)
+	return urls
+}
+
+func urlsForPortWithLAN(baseURL string, port int, lan *lanhttps.Listener) []string {
+	urls := urlsForPort(baseURL, port)
+	if lan != nil && lan.URL() != "" {
+		urls = append(urls, lan.URL())
+	}
 	return urls
 }
 
