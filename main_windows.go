@@ -144,7 +144,7 @@ func main() {
 	if err := startLAN(); err != nil {
 		recordLANFailure(tracker, ctl.Running())
 	} else if lan := getLAN(); lan != nil {
-		recordLANReady(tracker, lan)
+		recordLANReady(tracker, ctl.Running(), lan)
 	}
 
 	if ctl.Running() {
@@ -209,7 +209,7 @@ func main() {
 			if err := startLAN(); err != nil {
 				recordLANFailure(tracker, ctl.Running())
 			} else if lan := getLAN(); lan != nil {
-				recordLANReady(tracker, lan)
+				recordLANReady(tracker, ctl.Running(), lan)
 			}
 			tracker.SetURLs(urlsForPortWithLAN(cfg.BaseURL, ctl.Port(), getLAN()))
 			return nil
@@ -246,7 +246,8 @@ func recordLANFailure(tracker *status.Tracker, running bool) {
 	tracker.Log("error: LAN HTTPS unavailable; check LAN_HTTPS_URL, port and CA files")
 }
 
-func recordLANReady(tracker *status.Tracker, lan *lanhttps.Listener) {
+func recordLANReady(tracker *status.Tracker, running bool, lan *lanhttps.Listener) {
+	tracker.SetServer(running, nil)
 	tracker.Log("LAN HTTPS: " + lan.URL())
 	tracker.Log("export and trust /data/lan-tls/ca.crt; never share ca.key")
 }

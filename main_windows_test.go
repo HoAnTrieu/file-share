@@ -67,7 +67,6 @@ func TestLANStatusShowsExportInstructionOnlyWhenListenerStarts(t *testing.T) {
 			t.Fatalf("unsafe failure detail logged: %q", line)
 		}
 	}
-	tracker.SetServer(true, nil)
 	lan, err := lanhttps.Start(t.TempDir(), "https://"+testWindowsLANAddr(t), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -77,11 +76,13 @@ func TestLANStatusShowsExportInstructionOnlyWhenListenerStarts(t *testing.T) {
 		defer cancel()
 		_ = lan.Shutdown(ctx)
 	})
-	tracker.Log("LAN HTTPS: " + lan.URL())
-	tracker.Log("export and trust /data/lan-tls/ca.crt; never share ca.key")
+	if snap = tracker.Snapshot(); snap.ServerError != "LAN HTTPS unavailable" {
+		t.Fatal("listener startup should not silently alter GUI state")
+	}
+	recordLANReady(tracker, true, lan)
 	tracker.SetURLs(urlsForPortWithLAN("", 18080, lan))
 	snap = tracker.Snapshot()
-	if !slices.Contains(snap.URLs, lan.URL()) || !strings.Contains(strings.Join(snap.LogLines, "\n"), "ca.crt") {
+	if snap.ServerError != "" || !slices.Contains(snap.URLs, lan.URL()) || !strings.Contains(strings.Join(snap.LogLines, "\n"), "ca.crt") {
 		t.Fatalf("ready LAN HTTPS status = %+v", snap)
 	}
 }
