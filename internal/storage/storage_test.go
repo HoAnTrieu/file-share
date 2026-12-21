@@ -141,6 +141,29 @@ func TestCleanupRemovesExpiredStaleAndOrphans(t *testing.T) {
 	}
 }
 
+func TestCleanupAllowsPartPublication(t *testing.T) {
+	now := time.Now()
+	st, _ := newTestStore(t, now)
+	u, err := st.CreateUpload("publishing.bin", 1, "x", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The rename becomes visible before the metadata transaction commits.
+	path := filepath.Join(st.BlobDir(u.ID), "part-000001")
+	if err := os.WriteFile(path, []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Cleanup(now.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("cleanup removed a part being published: %v", err)
+	}
+	if res, err := st.Cleanup(now.Add(2 * time.Hour)); err != nil || res.Orphans != 1 {
+		t.Fatalf("abandoned part not collected: %+v, %v", res, err)
+	}
+}
+
 func TestCleanupKeepsUnknownRootFiles(t *testing.T) {
 	fixed := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 	st, dir := newTestStore(t, fixed)

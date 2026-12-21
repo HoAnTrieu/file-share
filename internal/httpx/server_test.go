@@ -11,8 +11,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"testing/fstest"
+	"testing/iotest"
 	"time"
 
 	"transfer/internal/config"
@@ -48,6 +50,7 @@ func newTestServerCaps(t *testing.T, up, down int) (*Server, string) {
 
 func TestRoundTrip(t *testing.T) {
 	srv, _ := newTestServer(t)
+	srv.tracker = status.New()
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
@@ -104,6 +107,38 @@ func TestRoundTrip(t *testing.T) {
 	got, _ := io.ReadAll(r.Body)
 	if !bytes.Equal(got, data) {
 		t.Fatal("checksum/content mismatch")
+	}
+	if _, err := srv.RunCleanup(); err != nil {
+		t.Fatal(err)
+	}
+	report, _ := json.Marshal(srv.tracker.Snapshot())
+	for _, field := range []string{"ReceiveNS", "SendNS", "UploadTimeouts"} {
+		if !bytes.Contains(report, []byte(`"`+field+`":`)) {
+			t.Errorf("missing %s", field)
+		}
+	}
+	for _, want := range []string{`"UploadOriginal":5000`, `"UploadWire":5000`, `"DownloadWire":5000`, `"DownloadOriginal":5000`, `"VerifyNS":`, `"WriteNS":`, `"CleanupNS":`} {
+		if !bytes.Contains(report, []byte(want)) {
+			t.Errorf("missing %s", want)
+		}
+	}
+}
+
+func TestCancelledUploadCannotRejoinWithOldTicket(t *testing.T) {
+	srv, _ := newTestServerCaps(t, 1, 1)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	_, out := postUpload(t, ts, "cancel.bin")
+	id := out["uploadId"].(string)
+	old := out["queue"].(map[string]any)["ticketId"].(string)
+	srv.q.Cancel(old)
+	req := httptest.NewRequest("PUT", "/api/uploads/"+id+"/parts/1", strings.NewReader("helloworld"))
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.Header.Set("X-Upload-Ticket", old)
+	w := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(w, req)
+	if w.Code != 409 || srv.q.Counts().UploadActive != 0 || srv.st.ReceivedBytes(id) != 0 {
+		t.Fatalf("stale PUT: %d %+v", w.Code, srv.q.Counts())
 	}
 }
 
@@ -301,6 +336,209 @@ func TestClientIPNormalizesMappedIPv4(t *testing.T) {
 	}
 }
 
+type gatedPartBody struct {
+	*bytes.Reader
+	started chan<- struct{}
+	release <-chan struct{}
+	once    sync.Once
+}
+
+func (b *gatedPartBody) Read(p []byte) (int, error) {
+	b.once.Do(func() {
+		close(b.started)
+		<-b.release
+	})
+	return b.Reader.Read(p)
+}
+
+// Hold the request at the first body read so the test controls publication order.
+func pausePart(t *testing.T, srv *Server, id, n, encoding string, data []byte) func() int {
+	t.Helper()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan struct{})
+	req := httptest.NewRequest("PUT", "/api/uploads/"+id+"/parts/"+n, &gatedPartBody{
+		Reader: bytes.NewReader(data), started: started, release: release,
+	})
+	req.Header.Set("X-Part-Encoding", encoding)
+	w := httptest.NewRecorder()
+	go func() {
+		defer close(done)
+		srv.uploadPart(w, req, id, n)
+	}()
+	unblock := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(unblock)
+	select {
+	case <-started:
+	case <-done:
+		t.Fatalf("part %s rejected before read: %d %s", n, w.Code, w.Body)
+	case <-time.After(3 * time.Second):
+		t.Fatalf("part %s blocked before body read", n)
+	}
+	return func() int {
+		t.Helper()
+		unblock()
+		select {
+		case <-done:
+			return w.Code
+		case <-time.After(3 * time.Second):
+			t.Fatalf("part %s blocked after body read", n)
+			return 0
+		}
+	}
+}
+
+func TestPartsOfOneUploadCanReceiveConcurrently(t *testing.T) {
+	srv, _ := newTestServerCaps(t, 1, 1)
+	u, err := srv.st.CreateUpload("parallel.bin", 3072, "application/octet-stream", 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := pausePart(t, srv, u.ID, "1", "", bytes.Repeat([]byte("a"), 1024))
+	second := pausePart(t, srv, u.ID, "2", "", bytes.Repeat([]byte("b"), 1024))
+	third := pausePart(t, srv, u.ID, "3", "", bytes.Repeat([]byte("c"), 1024))
+	if got := srv.q.Counts().UploadActive; got != 1 {
+		t.Fatalf("three parts occupied %d upload slots", got)
+	}
+	if res, err := srv.RunCleanup(); err != nil || res.Total() != 0 {
+		t.Fatalf("cleanup during reception: %+v, %v", res, err)
+	}
+	w := httptest.NewRecorder()
+	srv.uploadPart(w, httptest.NewRequest("PUT", "/", strings.NewReader(strings.Repeat("a", 1024))), u.ID, "1")
+	if w.Code != 429 {
+		t.Errorf("expected backpressure on excess request, got %d", w.Code)
+	}
+	if third() != 204 || second() != 204 || first() != 204 {
+		t.Fatal("concurrent part failed")
+	}
+	if got := srv.st.ReceivedBytes(u.ID); got != 3072 {
+		t.Fatalf("received %d bytes", got)
+	}
+}
+
+func TestDisabledGzipRejectedBeforeReadingBody(t *testing.T) {
+	srv, _ := newTestServer(t)
+	u, err := srv.st.CreateUpload("file.txt", 1024, "text/plain", 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := strings.NewReader("should not be read")
+	req := httptest.NewRequest("PUT", "/", body)
+	req.Header.Set("X-Part-Encoding", "gzip")
+	w := httptest.NewRecorder()
+	srv.uploadPart(w, req, u.ID, "1")
+	if w.Code != 400 || int64(body.Len()) != body.Size() {
+		t.Fatalf("status %d, consumed %d bytes", w.Code, body.Size()-int64(body.Len()))
+	}
+}
+
+func TestConcurrentPartPublication(t *testing.T) {
+	data := bytes.Repeat([]byte("a"), 1024)
+	other := bytes.Repeat([]byte("b"), 1024)
+	var encoded bytes.Buffer
+	gz := gzip.NewWriter(&encoded)
+	if _, err := gz.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, encoding, part string
+		body                 []byte
+		want                 int
+	}{
+		{"raw after gzip", "", "2", other, 400},
+		{"same gzip retry", "gzip", "1", encoded.Bytes(), 204},
+		{"different gzip part", "gzip", "2", encoded.Bytes(), 204},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, _ := newTestServer(t)
+			srv.cfg.CompressionMode = "auto"
+			u, err := srv.st.CreateUpload("file.txt", 2048, "text/plain", 7)
+			if err != nil {
+				t.Fatal(err)
+			}
+			late := pausePart(t, srv, u.ID, tc.part, tc.encoding, tc.body)
+			first := pausePart(t, srv, u.ID, "1", "gzip", encoded.Bytes())
+			if got := first(); got != 204 {
+				t.Fatalf("first gzip part: %d", got)
+			}
+			if got := late(); got != tc.want {
+				t.Fatalf("late part: %d, want %d", got, tc.want)
+			}
+			wantBytes := int64(1024)
+			if tc.want == 204 && tc.part == "2" {
+				wantBytes = 2048
+			}
+			if got := srv.st.ReceivedBytes(u.ID); got != wantBytes {
+				t.Fatalf("published %d bytes, want %d", got, wantBytes)
+			}
+			files, err := os.ReadDir(srv.st.BlobDir(u.ID))
+			if err != nil || len(files) != int(wantBytes/1024) {
+				t.Fatalf("unexpected files after publication: %v %v", files, err)
+			}
+		})
+	}
+}
+
+func TestStalledPartRechecksUpload(t *testing.T) {
+	for _, state := range []string{"complete", "deleted", "expired", "conflicting retry", "cancelled ticket"} {
+		t.Run(state, func(t *testing.T) {
+			srv, _ := newTestServerCaps(t, 1, 1)
+			u, err := srv.st.CreateUpload("file.bin", 1024, "application/octet-stream", 7)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data := bytes.Repeat([]byte("a"), 1024)
+			late := pausePart(t, srv, u.ID, "1", "", data)
+			w := httptest.NewRecorder()
+			want := 409
+			switch state {
+			case "complete", "conflicting retry":
+				if state == "conflicting retry" {
+					data = bytes.Repeat([]byte("b"), 1024)
+				}
+				first := pausePart(t, srv, u.ID, "1", "", data)
+				if got := first(); got != 204 {
+					t.Fatalf("first part: %d", got)
+				}
+				if state == "complete" {
+					srv.completeUpload(w, httptest.NewRequest("POST", "/", nil), u.ID)
+					if w.Code != 200 {
+						t.Fatalf("completion failed: %d", w.Code)
+					}
+				}
+			case "deleted":
+				srv.deleteUpload(w, httptest.NewRequest("DELETE", "/", nil), u.ID)
+				want = 404
+			case "expired":
+				srv.st.Exec("UPDATE uploads SET expires_at=1 WHERE id=?", u.ID)
+				want = 410
+			case "cancelled ticket":
+				srv.q.CancelTransfer(u.ID)
+			}
+			if got := late(); got != want {
+				t.Errorf("late part: %d, want %d", got, want)
+			}
+			if state == "complete" || state == "conflicting retry" {
+				part, err := srv.st.GetPart(u.ID, 1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got, err := os.ReadFile(part.Path); err != nil || !bytes.Equal(got, data) {
+					t.Fatalf("published bytes changed: %v", err)
+				}
+			} else if got := srv.st.ReceivedBytes(u.ID); got != 0 {
+				t.Errorf("published %d bytes after invalidation", got)
+			}
+			if state != "conflicting retry" && srv.q.Counts().UploadActive != 0 {
+				t.Error("upload slot still active")
+			}
+		})
+	}
+}
+
 type deadlineRecorder struct {
 	*httptest.ResponseRecorder
 	readDeadline time.Time
@@ -309,6 +547,30 @@ type deadlineRecorder struct {
 func (w *deadlineRecorder) SetReadDeadline(deadline time.Time) error {
 	w.readDeadline = deadline
 	return nil
+}
+
+func TestIdlePartTimeoutCanRetry(t *testing.T) {
+	srv, _ := newTestServer(t)
+	srv.tracker = status.New()
+	u, err := srv.st.CreateUpload("idle.bin", 1024, "application/octet-stream", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	put := func(body io.Reader) *deadlineRecorder {
+		w := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+		srv.uploadPart(w, httptest.NewRequest(http.MethodPut, "/", body), u.ID, "1")
+		return w
+	}
+	w := put(io.MultiReader(strings.NewReader("x"), iotest.ErrReader(os.ErrDeadlineExceeded)))
+	if srv.tracker.Snapshot().Metrics.UploadTimeouts != 1 {
+		t.Fatal("missing timeout counter")
+	}
+	if w.Code != http.StatusRequestTimeout || time.Until(w.readDeadline) > 40*time.Second || time.Until(w.readDeadline) <= 0 {
+		t.Fatalf("status=%d remaining=%v", w.Code, time.Until(w.readDeadline))
+	}
+	if retry := put(bytes.NewReader(make([]byte, 1024))); retry.Code != 204 {
+		t.Fatalf("retry: %d %s", retry.Code, retry.Body)
+	}
 }
 
 func TestPartUploadBoundsReadTime(t *testing.T) {
@@ -837,6 +1099,21 @@ func TestUploadQueueFull503(t *testing.T) {
 	}
 }
 
+type heldResponse struct {
+	*httptest.ResponseRecorder
+	entered, resume chan struct{}
+}
+
+func (h *heldResponse) Write(p []byte) (int, error) {
+	select {
+	case <-h.entered:
+	default:
+		close(h.entered)
+		<-h.resume
+	}
+	return h.ResponseRecorder.Write(p)
+}
+
 func TestDownloadQueueWaits(t *testing.T) {
 	srv, _ := newTestServerCaps(t, 1, 1)
 	ts := httptest.NewServer(srv.Handler())
@@ -860,18 +1137,19 @@ func TestDownloadQueueWaits(t *testing.T) {
 	}
 	resp.Body.Close()
 
-	req1, _ := http.NewRequest("GET", ts.URL+"/api/downloads/"+uid, nil)
-	req1.Header.Set("User-Agent", "client-one")
-	req1.Header.Set("Range", "bytes=0-1")
+	url := ts.URL + "/api/downloads/" + uid
+	req1, _ := http.NewRequest("POST", url+"/queue", nil)
 	resp1, err := http.DefaultClient.Do(req1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	io.Copy(io.Discard, resp1.Body)
+	var a struct{ TicketID string }
+	if err := json.NewDecoder(resp1.Body).Decode(&a); err != nil {
+		t.Fatal(err)
+	}
 	resp1.Body.Close()
 
 	req2, _ := http.NewRequest("GET", ts.URL+"/api/downloads/"+uid, nil)
-	req2.Header.Set("User-Agent", "client-two")
 	resp2, err := http.DefaultClient.Do(req2)
 	if err != nil {
 		t.Fatal(err)
@@ -881,6 +1159,44 @@ func TestDownloadQueueWaits(t *testing.T) {
 	resp2.Body.Close()
 	if resp2.StatusCode != 202 || q["state"] != "waiting" || int(q["position"].(float64)) != 2 {
 		t.Fatalf("second download: status=%d queue=%+v", resp2.StatusCode, q)
+	}
+	if !srv.q.Cancel(q["ticketId"].(string)) || srv.q.Counts().DownloadActive != 1 {
+		t.Fatal("cancel B affected A")
+	}
+	req, _ = http.NewRequest("GET", url+"?ticket="+a.TicketID, nil)
+	req.Header.Set("Range", "bytes=5-")
+	req.Header.Set("If-Range", fmt.Sprintf(`"%x"`, sha256.Sum256([]byte("helloworld"))))
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	body, _ := io.ReadAll(res.Body)
+	if res.StatusCode != 206 || string(body) != "world" || srv.q.Counts().DownloadActive != 0 {
+		t.Fatalf("resume %d %q %+v", res.StatusCode, body, srv.q.Counts())
+	}
+	// Block a real handler inside Write. Both direct clients use the same
+	// address, user agent and file, with no pre-reservation.
+	h := srv.Handler()
+	first := &heldResponse{httptest.NewRecorder(), make(chan struct{}), make(chan struct{})}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.ServeHTTP(first, httptest.NewRequest("GET", url, nil))
+	}()
+	defer func() { close(first.resume); <-done }()
+	select {
+	case <-first.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("first download never started")
+	}
+	for i := 0; i < 2; i++ {
+		second := httptest.NewRecorder()
+		h.ServeHTTP(second, httptest.NewRequest("GET", url, nil))
+		var wait struct{ TicketID string }
+		if second.Code != 202 || json.Unmarshal(second.Body.Bytes(), &wait) != nil || !srv.q.Cancel(wait.TicketID) {
+			t.Fatalf("concurrent GET %d: %d %s", i, second.Code, second.Body)
+		}
 	}
 }
 
@@ -919,9 +1235,14 @@ func TestFullDownloadReleasesSlot(t *testing.T) {
 	if resp1.StatusCode != 200 || !bytes.Equal(body1, data) {
 		t.Fatalf("first download: status=%d body=%q", resp1.StatusCode, body1)
 	}
+	if resp1.Header.Get("ETag") != fmt.Sprintf(`"%x"`, sha256.Sum256(data)) {
+		t.Error("missing strong identity validator")
+	}
 
 	req2, _ := http.NewRequest("GET", ts.URL+"/api/downloads/"+uid, nil)
 	req2.Header.Set("User-Agent", "client-two")
+	req2.Header.Set("Range", "bytes=5-")
+	req2.Header.Set("If-Range", `"old"`)
 	resp2, err := http.DefaultClient.Do(req2)
 	if err != nil {
 		t.Fatal(err)
@@ -930,6 +1251,38 @@ func TestFullDownloadReleasesSlot(t *testing.T) {
 	resp2.Body.Close()
 	if resp2.StatusCode != 200 || !bytes.Equal(body2, data) {
 		t.Fatalf("second download should be active immediately: status=%d body=%q", resp2.StatusCode, body2)
+	}
+	srv.st.Exec("UPDATE uploads SET download_limit=3 WHERE id=?", uid)
+	get := func(token, offset string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("GET", "/api/downloads/"+uid, nil)
+		req.Header.Set("X-Download-Resume", token)
+		if offset != "" {
+			req.Header.Set("X-Transfer-Retry", "1")
+			req.Header.Set("Range", "bytes="+offset+"-")
+			req.Header.Set("If-Range", resp1.Header.Get("ETag"))
+		}
+		w := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(w, req)
+		return w
+	}
+	original := get("new", "")
+	token := original.Header().Get("X-Download-Resume")
+	if original.Code != 200 || token == "" {
+		t.Fatal("no resume token")
+	}
+	if get("forged", "4").Code == 206 || get(token, "0").Code == 206 {
+		t.Fatal("invalid resume bypassed quota")
+	}
+	resumed := get(token, "5")
+	if resumed.Code != 206 || resumed.Body.String() != "world" {
+		t.Fatalf("valid continuation: %d", resumed.Code)
+	}
+	if get(token, "6").Code == 206 || get("new", "").Code != 429 {
+		t.Fatal("replay bypassed quota")
+	}
+	u, err := srv.st.GetUpload(uid)
+	if err != nil || u.DownloadCount != 3 {
+		t.Fatal("incorrect quota accounting")
 	}
 }
 

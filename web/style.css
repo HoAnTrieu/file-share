@@ -87,12 +87,13 @@ h1 { font-family: "PressStart", monospace; font-size: 15px; color: var(--accent)
 .panel h2 { font-family: "PressStart", monospace; font-size: 11px; color: var(--accent-2);
   margin: 0 0 12px; text-shadow: 0 0 4px var(--accent-2); }
 
-.file { display: grid; grid-template-columns: 28px 1fr auto; gap: 10px; align-items: center;
+.file { display: grid; grid-template-columns: 28px minmax(0, 1fr) auto; gap: 10px; align-items: center;
   padding: 10px 0; border-bottom: 1px dashed var(--border); }
 .file:last-child { border-bottom: 0; }
 .file .icon { font-family: "PressStart", monospace; font-size: 12px; color: var(--accent); }
 .file .name { font-size: 17px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.file .meta { color: var(--fg-dim); font-size: 15px; }
+.file .meta { color: var(--fg-dim); font-size: 15px; overflow-wrap: anywhere; }
+.download-name { font-size: 18px; margin-bottom: 4px; overflow-wrap: anywhere; }
 .bar { height: 12px; background: #000; border: 1px solid var(--border); margin-top: 4px; }
 .bar > span { display: block; height: 100%; background-color: #000;
   background-image: repeating-linear-gradient(90deg, var(--accent) 0 5px, transparent 5px 8px);

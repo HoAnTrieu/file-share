@@ -5,25 +5,39 @@ import (
 	"time"
 )
 
+// Metrics contains aggregate counters only, never per-transfer identifiers.
+type Metrics struct {
+	ReceiveNS, SendNS, UploadTimeouts                          int64
+	UploadOriginal, UploadWire, DownloadOriginal, DownloadWire int64
+	QueueNS, WriteNS, VerifyNS, CleanupNS                      int64
+	Retries, Interrupted, Cleanups                             int64
+}
+
 type Snapshot struct {
-	ServerRunning    bool
-	ServerError      string
-	Restarting       bool
-	UploadName       string
-	UploadProgress   float64
-	UploadSpeed      string
-	DownloadName     string
-	DownloadProgress float64
-	DownloadSpeed    string
-	URLs             []string
-	LogLines         []string
-	UploadActive     int
-	UploadWaiting    int
-	DownloadActive   int
-	DownloadWaiting  int
+	Metrics                      Metrics
+	HeapBytes                    uint64
+	DBBytes, WALBytes, UptimeSec int64
+	Goroutines                   int
+	ServerRunning                bool
+	ServerError                  string
+	Restarting                   bool
+	UploadName                   string
+	UploadProgress               float64
+	UploadSpeed                  string
+	DownloadName                 string
+	DownloadProgress             float64
+	DownloadSpeed                string
+	URLs                         []string
+	LogLines                     []string
+	UploadActive                 int
+	UploadWaiting                int
+	DownloadActive               int
+	DownloadWaiting              int
 }
 
 type Tracker struct {
+	metrics          Metrics
+	started          time.Time
 	mu               sync.Mutex
 	ServerRunning    bool
 	ServerError      string
@@ -44,7 +58,31 @@ type Tracker struct {
 	downloadUpdated  time.Time
 }
 
-func New() *Tracker { return &Tracker{UploadProgress: -1, DownloadProgress: -1} }
+func New() *Tracker { return &Tracker{started: time.Now(), UploadProgress: -1, DownloadProgress: -1} }
+
+func (t *Tracker) Record(m Metrics) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.metrics.UploadOriginal += m.UploadOriginal
+	t.metrics.UploadWire += m.UploadWire
+	t.metrics.DownloadOriginal += m.DownloadOriginal
+	t.metrics.DownloadWire += m.DownloadWire
+	t.metrics.WriteNS += m.WriteNS
+	t.metrics.ReceiveNS += m.ReceiveNS
+	t.metrics.SendNS += m.SendNS
+	t.metrics.UploadTimeouts += m.UploadTimeouts
+	t.metrics.VerifyNS += m.VerifyNS
+	t.metrics.CleanupNS += m.CleanupNS
+	t.metrics.Retries += m.Retries
+	t.metrics.Interrupted += m.Interrupted
+	t.metrics.Cleanups += m.Cleanups
+	if m.QueueNS > t.metrics.QueueNS {
+		t.metrics.QueueNS = m.QueueNS
+	}
+}
 
 func (t *Tracker) SetServer(running bool, err error) {
 	t.mu.Lock()
@@ -169,6 +207,7 @@ func (t *Tracker) Snapshot() Snapshot {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return Snapshot{
+		Metrics: t.metrics, UptimeSec: int64(time.Since(t.started).Seconds()),
 		ServerRunning:    t.ServerRunning,
 		ServerError:      t.ServerError,
 		Restarting:       t.Restarting,

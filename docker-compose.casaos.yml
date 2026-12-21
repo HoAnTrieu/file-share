@@ -2,7 +2,7 @@
 # exposing it publicly; for arm64 build locally until an arm64 image exists.
 services:
   transfer:
-    image: hoantrieu/file-transfer-exe:2.0.0-rc.1
+    image: hoantrieu/file-transfer-exe:2.0.0-rc.3.3
     container_name: transfer
     restart: unless-stopped
     read_only: true

@@ -33,6 +33,9 @@ func TestSnapshotAndSocketCleanup(t *testing.T) {
 	if !s.ServerRunning || s.UploadActive != 1 || s.DownloadWaiting != 3 || s.UploadName != "hello.txt" {
 		t.Fatalf("snapshot = %+v", s)
 	}
+	if s.Goroutines < 1 || s.HeapBytes == 0 || !strings.Contains(Render(s, false), "SQLite/WAL") {
+		t.Fatal("missing runtime diagnostics")
+	}
 	if info, err := os.Stat(SocketPath(dir)); err != nil || info.Mode().Perm() != 0600 {
 		t.Fatalf("socket permissions: %v %v", info, err)
 	}
