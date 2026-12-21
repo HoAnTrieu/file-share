@@ -28,6 +28,11 @@ A Matrix-pixel file transfer server with mandatory browser end-to-end encryption
 - **1 / 3 / 7 day expiry** — chosen per transfer and enforced by the server.
 - **Resumable uploads** — up to 3 parts in flight, bounded retries, per-part SHA-256,
   and browser recovery through IndexedDB/Web Locks after a tab closes.
+  On connection failures, HTTP 408, 429 or most 5xx responses, part uploads,
+  status checks and completion retry after 1, 2, 4, 8, then four 16-second waits.
+  HTTP 507 stops retries immediately. If recovery is enabled, select the same
+  file in the same browser profile and click Upload to resume before expiry.
+  Cancel discards the session.
 - **Verified downloads** — encrypted manifest is authenticated before queue or
   allocation; each part is hash-checked, decrypted and decompressed in order; the
   whole-file SHA-256 must match before the output is committed.

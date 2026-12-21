@@ -570,7 +570,7 @@ async def test_full_upload(browser, base: str) -> None:
     assert await page.eval_on_selector("#digestValue", "el => el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().right <= innerWidth")
     await page.evaluate("() => { navigator.clipboard.writeText = async () => { throw Error('denied'); }; }")
     await page.click("#copyDigest")
-    await page.wait_for_function("document.getSelection().toString() === document.querySelector('#digestValue').textContent")
+    assert await page.evaluate("document.getSelection().toString()") == digest
     await select_file(page, "other.bin", mime, b"other")
     assert await page.is_hidden("#digestPanel")
     assert await page.text_content("#digestValue") == ""
@@ -603,6 +603,97 @@ async def test_complete_queue_conflict(browser, base):
     finally:
         await ctx.close()
     print("ok Complete queue conflict preserves session and encrypted manifest")
+
+
+async def test_busy_recovery(browser, base):
+    ctx = await browser.new_context()
+    page = await ctx.new_page()
+    data = det(8192, 55)
+    parts, manifests, status_checks = [], [], []
+
+    async def intercept(route):
+        req = route.request
+        if req.method == "PUT":
+            parts.append(req.post_data_buffer)
+            if len(parts) == 1:
+                return await route.abort("connectionreset")
+            if len(parts) <= 3:
+                return await route.fulfill(status=502 if len(parts) == 2 else 429)
+            if len(parts) == 4:
+                return await route.fulfill(status=409, json={"error": {"code": "upload_ticket_expired"}})
+        elif req.method == "GET":
+            status_checks.append(req.url)
+            if len(status_checks) == 1:
+                return await route.fulfill(status=502)
+        elif req.url.endswith("/complete"):
+            manifests.append(req.post_data_buffer)
+            if len(manifests) <= 3:
+                return await route.fulfill(status=503)
+        await route.continue_()
+
+    try:
+        await page.route("**/api/uploads/**", intercept)
+        await page.goto(base)
+        await select_file(page, "busy.bin", "application/octet-stream", data)
+        await page.click("#uploadBtn")
+        await page.wait_for_selector('#shareCard:visible, #speedLine:text-is("UPLOAD STOPPED")', timeout=35000)
+        assert await page.is_visible("#shareCard"), (len(parts), len(status_checks), len(manifests))
+        assert len(parts) == 5 and len(set(parts)) == 1
+        assert len(status_checks) == 2
+        assert len(manifests) == 4 and len(set(manifests)) == 1
+        decrypt_link(base, await wait_share(page), data)
+    finally:
+        await ctx.close()
+    print("ok connection loss, 502/429, stale ticket, failed status GET and Complete 503")
+
+
+async def test_retry_limits(browser, base):
+    for scenario in ("exhaust", "storage", "cancel"):
+        ctx = await browser.new_context()
+        page = await ctx.new_page()
+        attempts = []
+
+        async def fail(route):
+            attempts.append(route.request.url)
+            await route.fulfill(status=507 if scenario == "storage" else 429)
+
+        try:
+            await page.route("**/api/uploads/*/parts/*", fail)
+            await page.goto(base)
+            if scenario == "exhaust":
+                # Compress only the backoff delays; keep network and UI timers real.
+                await page.evaluate("""() => {
+                  const original = window.sleep;
+                  window.delays = [];
+                  window.sleep = (ms, signal) => {
+                    delays.push(ms);
+                    return original(1, signal);
+                  };
+                }""")
+            data = det(512, 60)
+            await select_file(page, "limits.bin", "application/octet-stream", data)
+            await page.click("#uploadBtn")
+            if scenario == "cancel":
+                await page.locator("#speedLine", has_text="retries 1").wait_for(timeout=5000)
+                await page.click("#cancelBtn")
+            await page.wait_for_selector("#uploadBtn:enabled", timeout=6000)
+            if scenario == "exhaust":
+                assert await page.evaluate("window.delays") == [1000, 2000, 4000, 8000] + [16000]*4
+            assert len(attempts) == (9 if scenario == "exhaust" else 1)
+            assert len((await raw_idb(page))["records"]) == (0 if scenario == "cancel" else 1)
+            assert not await page.is_visible("#shareCard")
+            if scenario != "cancel":
+                # Finish the retained session before starting the next case:
+                # the default queue has just one upload slot.
+                await page.unroute("**/api/uploads/*/parts/*", fail)
+                await page.click("#uploadBtn")
+                link = await wait_share(page, timeout=15000)
+                uid, _ = parse_link(link)
+                assert all(f"/uploads/{uid}/" in url for url in attempts)
+                decrypt_link(base, link, data)
+        finally:
+            await ctx.close()
+    print("ok retry budget, storage stop and cancel during backoff")
 
 
 async def test_retry_bodies_and_complete_ack(browser, base: str) -> None:
@@ -1574,8 +1665,11 @@ async def main() -> None:
                     await test_full_upload(browser, base)
                     await test_complete_queue_conflict(browser, base)
                     await test_retry_bodies_and_complete_ack(browser, base)
+                    await test_busy_recovery(browser, base)
                     await test_recover_after_put_tab_close(browser, base)
                     await test_recover_after_complete_ack_lost(browser, base)
+                with server(exe) as base:
+                    await test_retry_limits(browser, base)
                 with server(exe) as base:
                     await test_source_changed_requires_new_upload(browser, base)
                     await test_two_tabs_same_name_size_and_lock(browser, base)

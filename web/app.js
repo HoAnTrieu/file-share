@@ -45,8 +45,9 @@ const MAX_MANIFEST = 512 * 1024;
 const HASH_CHUNK = 1024 * 1024;
 const SEAL_POOL_SIZE = 3;
 const PUT_CONCURRENCY = 3;
-const MAX_PART_ATTEMPTS = 3;
-const MAX_COMPLETE_ATTEMPTS = 3;
+// Leave time for a stalled reader (35s) and an expired queue lease (60s).
+// These are delays between transient failures, independent of queue polling.
+const RETRY_DELAYS_MS = [1000, 2000, 4000, 8000, 16000, 16000, 16000, 16000];
 const XHR_TIMEOUT_MS = 45000;
 const encoder = new TextEncoder();
 
@@ -432,11 +433,24 @@ async function updateTicket(ctx, ticketId) {
   await persistState(ctx);
 }
 
-async function refreshStatus(ctx) {
+async function refreshStatus(ctx, signal = ctx.run.signal) {
   const state = ctx.state;
-  const res = await requestJSON(ctx.run.signal, "GET",
-    `/api/uploads/${encodeURIComponent(state.id)}`,
-    { headers: { "X-Write-Token": state.writeToken } }, 15000);
+  let res;
+  for (let attempt = 1; ; attempt++) {
+    checkAbort(signal);
+    if (isExpiredNow(state.expiresAt)) throw new UploadError("expired", MSG_EXPIRED);
+    try {
+      res = await requestJSON(signal, "GET", `/api/uploads/${encodeURIComponent(state.id)}`,
+        { headers: { "X-Write-Token": state.writeToken } }, 15000);
+    } catch (err) {
+      if (err.kind !== "transient") throw err;
+      res = null;
+    }
+    const delay = retryDelay(res, attempt);
+    if (!delay) break;
+    await sleep(delay, signal);
+  }
+  if (!res) throw new UploadError("transient", MSG_TRANSIENT);
   if (res.status === 404 || res.status === 410) {
     throw new UploadError("expired", MSG_EXPIRED);
   }
@@ -585,6 +599,15 @@ async function cancelServerUpload(id, token) {
       clearTimeout(timer);
     }
   } catch (e) { /* best effort server cleanup */ }
+}
+
+function retryDelay(result, attempt) {
+  const status = result?.status ?? 0;
+  if (status === 507) throw new UploadError("transient", "INSUFFICIENT STORAGE");
+  if (status === 0 || status === 408 || status === 429 || (status >= 500 && status < 600)) {
+    return RETRY_DELAYS_MS[attempt - 1] || 0;
+  }
+  return 0;
 }
 
 function sleep(ms, signal) {
@@ -1123,7 +1146,7 @@ async function sendPartWithRetry(ctx, n, body, signal) {
         ctx.pending.delete(n);
         if (isTicketConflict(result.text)) {
           if (++reacquire > 3) throw new UploadError("transient", MSG_TRANSIENT);
-          const status = await refreshStatus(ctx);
+          const status = await refreshStatus(ctx, signal);
           if (status.status !== "uploading" || !status.queue) {
             throw new UploadError("verify", MSG_VERIFY);
           }
@@ -1138,13 +1161,12 @@ async function sendPartWithRetry(ctx, n, body, signal) {
         throw new UploadError("verify", "UPLOAD REJECTED - START A NEW UPLOAD");
       }
     }
-    if (attempt >= MAX_PART_ATTEMPTS) {
-      ctx.pending.delete(n);
-      throw new UploadError("transient", MSG_TRANSIENT);
-    }
-    if (attempt > 1 || result) ctx.retries++;
+    ctx.pending.delete(n);
+    const delay = retryDelay(result, attempt);
+    if (!delay) throw new UploadError("transient", MSG_TRANSIENT);
+    ctx.retries++;
     renderUploadProgress(ctx, "UPLOADING");
-    await sleep(300 * Math.pow(2, attempt - 1), signal);
+    await sleep(delay, signal);
   }
 }
 
@@ -1347,7 +1369,7 @@ async function postCompleteWithRetry(ctx, manifestBytes) {
         const d = result.data;
         if (!isPlainObject(d) || d.uploadId !== state.id ||
             typeof d.etag !== "string" || !/^"[0-9a-f]{64}"$/.test(d.etag)) {
-          if (attempt >= MAX_COMPLETE_ATTEMPTS) {
+          if (attempt >= 3) {
             throw new UploadError("transient", MSG_COMPLETE_TRANSIENT);
           }
           await sleep(300 * Math.pow(2, attempt - 1), run.signal);
@@ -1382,11 +1404,11 @@ async function postCompleteWithRetry(ctx, manifestBytes) {
         throw new UploadError("verify", "COMPLETE REJECTED - START A NEW UPLOAD");
       }
     }
-    if (attempt >= MAX_COMPLETE_ATTEMPTS) {
-      throw new UploadError("transient", MSG_COMPLETE_TRANSIENT);
-    }
+    const delay = retryDelay(result, attempt);
+    if (!delay) throw new UploadError("transient", MSG_COMPLETE_TRANSIENT);
+    ctx.retries++;
     renderUploadProgress(ctx);
-    await sleep(300 * Math.pow(2, attempt - 1), run.signal);
+    await sleep(delay, run.signal);
   }
 }
 
