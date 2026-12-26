@@ -136,7 +136,13 @@ In the Windows rc.5.3 EXE, check the LAN address shown in the log and click
 **ENABLE HTTPS** on a trusted private network. **COPY** now copies the HTTPS
 URL. **EXPORT CA** opens a temporary folder containing only the public `ca.crt`.
 Verify and install this certificate on each client as described below.
-The HTTP port editor does not change the HTTPS port (18443). **DISABLE HTTPS**
+Edit HTTP and HTTPS (default 18443) together and click **APPLY** once or press
+Enter in either field. Choose distinct ports from 1024 to 65535. Finish any
+transfers first. A bind failure keeps the old listeners. While HTTPS is off,
+APPLY stores its port for the next enable without starting a listener. Share
+the new address after a change; links with the old port need updating.
+Replace 18443 in the firewall examples below if you change the HTTPS port.
+**DISABLE HTTPS**
 keeps the CA for next time. The app remembers the selected address in
 `lan-https.url` under the data directory. If the PC's IP changes, click
 **ENABLE HTTPS** again after the failed start to detect the new IP.

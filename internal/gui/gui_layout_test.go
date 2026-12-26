@@ -26,12 +26,25 @@ func newThemeForTest() *material.Theme {
 func newUIForTest() *UI {
 	ui := &UI{}
 	ui.PortEd.SetText("8080")
+	ui.HTTPSPortEd.SetText("18443")
 	ui.ApplyEnabled = true
 	ui.CleanEnabled = true
 	ui.RestartEnabled = true
 	ui.LANEnabled = true
 	ui.LANActive = true
 	return ui
+}
+
+func TestSharedApply(t *testing.T) {
+	ui := newUIForTest()
+	ui.ApplyBtn.Click()
+	if !ui.submitPorts(layout.Context{}) || ui.submitPorts(layout.Context{}) {
+		t.Fatal("expected one submission")
+	}
+	h, s := ui.ports()
+	if h != 8080 || s != 18443 {
+		t.Fatal(h, s)
+	}
 }
 
 func TestLayoutRows(t *testing.T) {

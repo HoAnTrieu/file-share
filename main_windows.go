@@ -112,13 +112,14 @@ func main() {
 	if !fromEnv {
 		lanURL = savedLAN(cfg.DataDir)
 	}
+	tlsPort := httpsPort(cfg.DataDir, lanURL)
 	var lanMu sync.Mutex
 	var lanListener *lanhttps.Listener
 	startLAN := func() error {
 		if lanListener != nil || lanURL == "" {
 			return nil
 		}
-		l, err := lanhttps.Start(cfg.DataDir, lanURL, srv.Handler())
+		l, err := startWindowsLAN(cfg.DataDir, lanURL, srv.Handler())
 		if err != nil {
 			return err
 		}
@@ -149,7 +150,7 @@ func main() {
 	} else if lan := lanListener; lan != nil {
 		recordLANReady(tracker, ctl.Running(), lan)
 	} else {
-		tracker.Log("ENABLE HTTPS: " + localIP() + ":18443")
+		tracker.Log("ENABLE HTTPS: " + localIP() + ":" + strconv.Itoa(tlsPort))
 	}
 	refreshURLs()
 	if ctl.Running() {
@@ -185,6 +186,7 @@ func main() {
 	}()
 
 	go gui.Run(tracker, gui.Actions{
+		HTTPSPort: tlsPort,
 		LANActive: func() bool {
 			lanMu.Lock()
 			defer lanMu.Unlock()
@@ -212,16 +214,26 @@ func main() {
 				}
 				tracker.Log("LAN HTTPS disabled")
 			} else {
-				lanURL = os.Getenv("LAN_HTTPS_URL")
-				if lanURL == "" {
-					ip := localIP()
-					if !net.ParseIP(ip).IsPrivate() {
-						tracker.Log("Connect to a private LAN first")
+				if tlsPort == ctl.Port() {
+					tracker.Log("Choose a different HTTPS port")
+					return
+				}
+				ip := localIP()
+				if raw := os.Getenv("LAN_HTTPS_URL"); raw != "" {
+					addr, err := lanhttps.Parse(raw)
+					if err != nil {
+						tracker.Log("Invalid LAN_HTTPS_URL")
 						return
 					}
-					lanURL = "https://" + ip + ":18443"
+					ip = addr.Addr().String()
 				}
+				if !net.ParseIP(ip).IsPrivate() {
+					tracker.Log("Connect to a private LAN first")
+					return
+				}
+				lanURL = "https://" + ip + ":" + strconv.Itoa(tlsPort)
 				if err := startLAN(); err != nil {
+					lanURL = ""
 					recordLANFailure(tracker, ctl.Running())
 					tracker.Log("Check LAN IP, port and CA files")
 					return
@@ -236,17 +248,36 @@ func main() {
 			}
 		},
 		CurrentPort: func() int { return ctl.Port() },
-		ApplyPort: func(p int) error {
+		ApplyPorts: func(p, s int) error {
 			lanMu.Lock()
 			defer lanMu.Unlock()
-			if err := ctl.ChangePort(p); err != nil {
+			oldHTTP := ctl.Port()
+			next, err := applyPorts(ctl, tracker, cfg.DataDir, srv.Handler(), lanListener, p, s)
+			if err != nil {
 				return err
 			}
-			srv.ResetQueue()
+			lanListener = next
+			lanURL = next.URL()
+			tlsPort = s
+			if p != oldHTTP {
+				srv.ResetQueue()
+			}
+			if !fromEnv {
+				if saveHTTPSPort(cfg.DataDir, s) != nil || saveLAN(cfg.DataDir, lanURL) != nil {
+					tracker.Log("Cannot save HTTPS settings")
+				}
+			} else {
+				tracker.Log("LAN_HTTPS_URL overrides on next launch")
+			}
 			if err := portcfg.Save(portFile, p); err != nil {
 				tracker.Log("error: save port: " + err.Error())
 			}
 			refreshURLs()
+			if next != nil {
+				recordLANReady(tracker, ctl.Running(), next)
+			} else {
+				tracker.Log("HTTPS off; port " + strconv.Itoa(s))
+			}
 			logShare(tracker, p)
 			return nil
 		},

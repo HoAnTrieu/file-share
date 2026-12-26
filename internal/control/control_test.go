@@ -149,6 +149,9 @@ func TestChangePortMovesServer(t *testing.T) {
 	if err := c.ChangePort(next); err != nil {
 		t.Fatal(err)
 	}
+	if c.Addr() != "127.0.0.1:"+strconv.Itoa(next) {
+		t.Fatal("changed bind host", c.Addr())
+	}
 	if err := get("127.0.0.1:" + strconv.Itoa(next)); err != nil {
 		t.Fatalf("new port not serving: %v", err)
 	}

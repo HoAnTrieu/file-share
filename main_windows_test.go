@@ -14,9 +14,67 @@ import (
 	"testing"
 	"time"
 
+	"transfer/internal/control"
 	"transfer/internal/lanhttps"
 	"transfer/internal/status"
 )
+
+func TestApplyPorts(t *testing.T) {
+	dir := t.TempDir()
+	tr := status.New()
+	ctl := control.New("127.0.0.1:0", nil, tr, nil)
+	if err := ctl.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer ctl.Stop()
+	h := ctl.Port()
+	old, err := lanhttps.Start(dir, "https://"+testWindowsLANAddr(t), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.Shutdown(context.Background())
+	ca, _ := os.ReadFile(filepath.Join(dir, "lan-tls", "ca.crt"))
+	busy, err := net.Listen("tcp4", "0.0.0.0:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busy.Close()
+	b := busy.Addr().(*net.TCPAddr).Port
+	free := func() int { return int(netip.MustParseAddrPort(testWindowsLANAddr(t)).Port()) }
+	nh, ns := free(), free()
+	for _, pair := range [][2]int{{nh, b}, {b, ns}, {nh, nh}, {80, ns}, {nh, 65536}, {nh, ns}} {
+		if pair == [2]int{nh, ns} {
+			tr.SetQueue(1, 0, 0, 0)
+		}
+		if _, err := applyPorts(ctl, tr, dir, nil, old, pair[0], pair[1]); err == nil {
+			t.Fatal("accepted", pair)
+		}
+		if ctl.Port() != h || !ctl.Running() {
+			t.Fatal("lost HTTP")
+		}
+		conn, err := net.DialTimeout("tcp", strings.TrimPrefix(old.URL(), "https://"), time.Second)
+		if err != nil {
+			t.Fatal("lost TLS", err)
+		}
+		conn.Close()
+	}
+	tr.SetQueue(0, 0, 0, 0)
+	next, err := applyPorts(ctl, tr, dir, nil, old, nh, ns)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer next.Shutdown(context.Background())
+	after, _ := os.ReadFile(filepath.Join(dir, "lan-tls", "ca.crt"))
+	if next.Port() != ns || ctl.Port() != nh || len(ca) == 0 || string(after) != string(ca) {
+		t.Fatal("port/CA mismatch")
+	}
+	if err := saveHTTPSPort(dir, ns); err != nil || httpsPort(dir, "") != ns || savedLAN(dir) != "" {
+		t.Fatal("disabled preference", err)
+	}
+	if httpsPort(dir, old.URL()) != old.Port() {
+		t.Fatal("URL override ignored")
+	}
+}
 
 func TestURLsForPortWithLANKeepsHTTPAndAddsOnlyStartedHTTPS(t *testing.T) {
 	wantHTTP := urlsForPort("", 18080)

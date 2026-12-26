@@ -7,7 +7,6 @@ import (
 	"image"
 	"image/color"
 	"strconv"
-	"strings"
 	"sync/atomic"
 	"time"
 
@@ -66,7 +65,8 @@ type Actions struct {
 	ToggleLAN   func()
 	ExportCA    func() error
 	CurrentPort func() int
-	ApplyPort   func(port int) error
+	HTTPSPort   int
+	ApplyPorts  func(httpPort, httpsPort int) error
 	Restart     func() error
 	Cleanup     func() (storage.CleanupResult, error)
 }
@@ -76,6 +76,7 @@ type UI struct {
 	LANActive, LANEnabled bool
 	URLBtn                widget.Clickable
 	PortEd                widget.Editor
+	HTTPSPortEd           widget.Editor
 	ApplyBtn              widget.Clickable
 	CleanBtn              widget.Clickable
 	RestartBtn            widget.Clickable
@@ -339,47 +340,61 @@ func portRow(gtx layout.Context, th *material.Theme, ui *UI) layout.Dimensions {
 	inset := gtx.Dp(unit.Dp(1))
 	paint.FillShape(gtx.Ops, colPanel, clip.Rect{Min: image.Pt(inset, inset), Max: image.Pt(w-inset, h-inset)}.Op())
 
-	place(gtx, 6, 10, 34, 12, func(c layout.Context) layout.Dimensions {
-		lbl := material.Caption(th, "HTTP")
-		lbl.Color = colAccent
-		lbl.TextSize = unit.Sp(9)
-		lbl.Font.Typeface = "Go Mono"
-		return lbl.Layout(c)
-	})
+	field := func(x unit.Dp, name string, editor *widget.Editor) {
+		place(gtx, x, 10, 38, 12, func(c layout.Context) layout.Dimensions {
+			lbl := material.Caption(th, name)
+			lbl.Color = colAccent
+			lbl.TextSize = unit.Sp(9)
+			lbl.Font.Typeface = "Go Mono"
+			return lbl.Layout(c)
+		})
 
-	// Editor box.
-	place(gtx, 42, 3, 78, 26, func(c layout.Context) layout.Dimensions {
-		paint.FillShape(c.Ops, colBg, clip.Rect{Max: image.Pt(c.Constraints.Max.X, c.Constraints.Max.Y)}.Op())
-		return layout.Dimensions{Size: image.Pt(c.Constraints.Max.X, c.Constraints.Max.Y)}
-	})
-	place(gtx, 43, 4, 76, 24, func(c layout.Context) layout.Dimensions {
-		b := widget.Border{Color: colAccent, Width: unit.Dp(1)}
-		return b.Layout(c, func(c layout.Context) layout.Dimensions {
-			place(c, 4, 4, 68, 16, func(ec layout.Context) layout.Dimensions {
-				ed := material.Editor(th, &ui.PortEd, "")
-				ed.TextSize = unit.Sp(10)
-				ed.Color = colFg
-				ed.HintColor = colDim
-				ed.Font.Typeface = "Go Mono"
-				return ed.Layout(ec)
-			})
+		// Editor box.
+		place(gtx, x+38, 3, 78, 26, func(c layout.Context) layout.Dimensions {
+			paint.FillShape(c.Ops, colBg, clip.Rect{Max: image.Pt(c.Constraints.Max.X, c.Constraints.Max.Y)}.Op())
 			return layout.Dimensions{Size: image.Pt(c.Constraints.Max.X, c.Constraints.Max.Y)}
 		})
-	})
+		place(gtx, x+39, 4, 76, 24, func(c layout.Context) layout.Dimensions {
+			b := widget.Border{Color: colAccent, Width: unit.Dp(1)}
+			return b.Layout(c, func(c layout.Context) layout.Dimensions {
+				place(c, 4, 4, 68, 16, func(ec layout.Context) layout.Dimensions {
+					ed := material.Editor(th, editor, "")
+					ed.TextSize = unit.Sp(10)
+					ed.Color = colFg
+					ed.HintColor = colDim
+					ed.Font.Typeface = "Go Mono"
+					return ed.Layout(ec)
+				})
+				return layout.Dimensions{Size: image.Pt(c.Constraints.Max.X, c.Constraints.Max.Y)}
+			})
+		})
 
-	place(gtx, 128, 1, 64, 30, func(c layout.Context) layout.Dimensions {
+	}
+	field(6, "HTTP", &ui.PortEd)
+	field(138, "HTTPS", &ui.HTTPSPortEd)
+	place(gtx, 268, 3, 66, 26, func(c layout.Context) layout.Dimensions {
 		return pixelButton(c, th, &ui.ApplyBtn, "APPLY", ui.ApplyEnabled)
 	})
 
-	place(gtx, 198, 10, 132, 12, func(c layout.Context) layout.Dimensions {
-		lbl := material.Caption(th, "1024-65535")
-		lbl.Color = colDim
-		lbl.TextSize = unit.Sp(8)
-		lbl.Font.Typeface = "Go Mono"
-		return lbl.Layout(c)
-	})
-
 	return layout.Dimensions{Size: image.Pt(w, h)}
+}
+
+func (ui *UI) ports() (int, int) {
+	h, _ := strconv.Atoi(ui.PortEd.Text())
+	s, _ := strconv.Atoi(ui.HTTPSPortEd.Text())
+	return h, s
+}
+
+func (ui *UI) submitPorts(gtx layout.Context) bool {
+	submit := ui.ApplyBtn.Clicked(gtx)
+	for _, ed := range []*widget.Editor{&ui.PortEd, &ui.HTTPSPortEd} {
+		if ev, ok := ed.Update(gtx); ok {
+			if _, ok := ev.(widget.SubmitEvent); ok {
+				submit = true
+			}
+		}
+	}
+	return submit && ui.ApplyEnabled
 }
 
 func buttonsRow(gtx layout.Context, th *material.Theme, ui *UI) layout.Dimensions {
@@ -497,14 +512,17 @@ func Run(tracker *status.Tracker, actions Actions, shutdown func()) {
 	th.Palette.ContrastBg = colAccent
 
 	ui := &UI{}
-	ui.PortEd.SingleLine = true
-	ui.PortEd.Filter = "0123456789"
-	ui.PortEd.MaxLen = 5
-	ui.PortEd.Submit = true
+	for _, ed := range []*widget.Editor{&ui.PortEd, &ui.HTTPSPortEd} {
+		ed.SingleLine = true
+		ed.Filter = "0123456789"
+		ed.MaxLen = 5
+		ed.Submit = true
+	}
+	ui.HTTPSPortEd.SetText(strconv.Itoa(actions.HTTPSPort))
 	if actions.CurrentPort != nil {
 		ui.PortEd.SetText(strconv.Itoa(actions.CurrentPort()))
 	}
-	ui.ApplyEnabled = actions.ApplyPort != nil
+	ui.ApplyEnabled = actions.ApplyPorts != nil
 	ui.CleanEnabled = actions.Cleanup != nil
 	ui.RestartEnabled = actions.Restart != nil
 
@@ -515,24 +533,18 @@ func Run(tracker *status.Tracker, actions Actions, shutdown func()) {
 	var pending copyJob
 
 	applyPort := func() {
-		if actions.ApplyPort == nil || !applying.CompareAndSwap(false, true) {
+		if actions.ApplyPorts == nil || changingLAN.Load() || restarting.Load() || !applying.CompareAndSwap(false, true) {
 			return
 		}
-		txt := strings.TrimSpace(ui.PortEd.Text())
-		p, err := strconv.Atoi(txt)
-		if err != nil || p < 1024 || p > 65535 {
-			snap := tracker.Snapshot()
-			tracker.SetServer(snap.ServerRunning, fmt.Errorf("invalid port"))
-			tracker.Log("error: port " + txt + " invalid")
-			applying.Store(false)
-			return
-		}
+		h, s := ui.ports()
 		go func() {
 			defer func() {
 				applying.Store(false)
 				w.Invalidate()
 			}()
-			_ = actions.ApplyPort(p)
+			if err := actions.ApplyPorts(h, s); err != nil {
+				tracker.Log(err.Error())
+			}
 		}()
 	}
 
@@ -606,13 +618,7 @@ func Run(tracker *status.Tracker, actions Actions, shutdown func()) {
 				pending.start(func() error { return copyToClipboard(window, url) })
 			}
 
-			if ev, ok := ui.PortEd.Update(gtx); ok {
-				if _, isSubmit := ev.(widget.SubmitEvent); isSubmit {
-					applyPort()
-				}
-			}
-
-			if ui.ApplyBtn.Clicked(gtx) {
+			if ui.submitPorts(gtx) {
 				applyPort()
 			}
 
@@ -635,7 +641,7 @@ func Run(tracker *status.Tracker, actions Actions, shutdown func()) {
 			}
 
 			restartClicked := ui.RestartBtn.Clicked(gtx)
-			if restartClicked && ui.RestartEnabled && !restarting.Load() {
+			if restartClicked && ui.RestartEnabled && !restarting.Load() && !applying.Load() && !changingLAN.Load() {
 				active := (snap.UploadProgress >= 0 && snap.UploadProgress < 1) ||
 					(snap.DownloadProgress >= 0 && snap.DownloadProgress < 1)
 				now := time.Now()
@@ -655,8 +661,9 @@ func Run(tracker *status.Tracker, actions Actions, shutdown func()) {
 			ui.CopyDone = time.Now().Before(ui.CopyUntil)
 			ui.CleanRunning = cleanRunning.Load()
 			ui.CleanEnabled = actions.Cleanup != nil && !cleanRunning.Load()
-			ui.ApplyEnabled = actions.ApplyPort != nil && !applying.Load()
-			ui.RestartEnabled = actions.Restart != nil && !restarting.Load()
+			idle := !applying.Load() && !restarting.Load() && !changingLAN.Load()
+			ui.ApplyEnabled = actions.ApplyPorts != nil && idle
+			ui.RestartEnabled = actions.Restart != nil && idle
 
 			Layout(gtx, th, snap, ui)
 			e.Frame(gtx.Ops)
