@@ -4,6 +4,8 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"net"
 	"net/netip"
 	"os"
@@ -34,6 +36,18 @@ func TestApplyPorts(t *testing.T) {
 	}
 	defer old.Shutdown(context.Background())
 	ca, _ := os.ReadFile(filepath.Join(dir, "lan-tls", "ca.crt"))
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(ca) {
+		t.Fatal("missing LAN CA")
+	}
+	checkTLS := func(l *lanhttps.Listener) {
+		t.Helper()
+		conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 3 * time.Second}, "tcp", strings.TrimPrefix(l.URL(), "https://"), &tls.Config{RootCAs: roots})
+		if err != nil {
+			t.Fatal("lost trusted HTTPS", err)
+		}
+		conn.Close()
+	}
 	busy, err := net.Listen("tcp4", "0.0.0.0:0")
 	if err != nil {
 		t.Fatal(err)
@@ -52,11 +66,7 @@ func TestApplyPorts(t *testing.T) {
 		if ctl.Port() != h || !ctl.Running() {
 			t.Fatal("lost HTTP")
 		}
-		conn, err := net.DialTimeout("tcp", strings.TrimPrefix(old.URL(), "https://"), time.Second)
-		if err != nil {
-			t.Fatal("lost TLS", err)
-		}
-		conn.Close()
+		checkTLS(old)
 	}
 	tr.SetQueue(0, 0, 0, 0)
 	next, err := applyPorts(ctl, tr, dir, nil, old, nh, ns)
@@ -64,6 +74,7 @@ func TestApplyPorts(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer next.Shutdown(context.Background())
+	checkTLS(next)
 	after, _ := os.ReadFile(filepath.Join(dir, "lan-tls", "ca.crt"))
 	if next.Port() != ns || ctl.Port() != nh || len(ca) == 0 || string(after) != string(ca) {
 		t.Fatal("port/CA mismatch")
