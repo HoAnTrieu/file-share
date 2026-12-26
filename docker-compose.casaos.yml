@@ -2,7 +2,7 @@
 # First rc.5 installation: use a fresh directory. See DEPLOY.md.
 services:
   transfer:
-    image: hoantrieu/file-transfer-exe:2.0.0-rc.5.2
+    image: hoantrieu/file-transfer-exe:2.0.0-rc.5.3
     container_name: transfer-rc5
     restart: unless-stopped
     read_only: true
@@ -16,7 +16,8 @@ services:
     pids_limit: 256
     ports:
       - "18080:18080" # requires HTTPS reverse proxy/tunnel; bind 127.0.0.1:18080:18080 for a host proxy
-      # Optional: replace with your private host IP, match LAN_HTTPS_URL and uncomment.
+      # Prefer docker-compose.lan.yml with LAN_IP and optional LAN_PORT (DEPLOY.md).
+      # For manual setup only: match LAN_HTTPS_URL and uncomment.
       # - "192.168.1.61:18443:18443"
     volumes:
       - /DATA/AppData/transfer-exe-rc5/data:/data

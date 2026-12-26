@@ -6,14 +6,15 @@ import http.client
 from pathlib import Path
 import socket
 import ssl
+import subprocess
 import tempfile
 
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 from playwright.sync_api import sync_playwright
 
-from rc5_release import wait_health, http_request
-from rc5_soak import docker
+from rc5_release import VERSION, wait_health, http_request
+from rc5_soak import DOCKER, docker
 
 IP = "10.88.77.66"
 HOST = IP + ":18443"
@@ -52,8 +53,7 @@ def round_trip(port, leaf, base):
         try:
             page = browser.new_page()
             page.goto(ORIGIN)
-            if page.is_visible("#infoAgree"):
-                page.click("#infoAgree")
+            page.click("#infoAgree", timeout=5000)
             assert page.evaluate("window.isSecureContext && !!crypto.subtle")
             page.set_input_files("#fileInput", {"name": "lan.bin", "mimeType": "application/octet-stream",
                                                 "buffer": data})
@@ -85,7 +85,7 @@ def round_trip(port, leaf, base):
 def endpoints(cid):
     base = "http://" + docker("port", cid, "18080/tcp")
     port = int(docker("port", cid, "18443/tcp").split(":")[-1])
-    wait_health(base)
+    assert wait_health(base)["version"] == VERSION
     return base, port
 
 
@@ -97,6 +97,8 @@ def run(image):
                  "-e", "TRUST_PROXY=1", image)
     try:
         base, port = endpoints(cid)
+        logs = subprocess.check_output([*DOCKER, "logs", cid], stderr=subprocess.STDOUT, text=True)
+        assert ORIGIN in logs and "/data/lan-tls/ca.crt" in logs
         ca = docker("exec", cid, "cat", "/data/lan-tls/ca.crt")
         probe(port, ca)
         probe(port, ca, origin="https://public.example", status=403)

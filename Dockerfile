@@ -2,7 +2,7 @@
 FROM --platform=$BUILDPLATFORM golang:1.25-alpine AS build
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
-ARG VERSION=2.0.0-rc.5.2
+ARG VERSION=2.0.0-rc.5.3
 WORKDIR /src
 COPY go.mod go.sum* ./
 RUN go mod download
@@ -13,7 +13,7 @@ RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
 
 # One non-root runtime with a shell for the CasaOS Terminal.
 FROM busybox:stable@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662
-ARG VERSION=2.0.0-rc.5.2
+ARG VERSION=2.0.0-rc.5.3
 LABEL org.opencontainers.image.title="TRANSFER.EXE" \
       org.opencontainers.image.description="End-to-end encrypted single-file, no-sign-in file transfer (e2ee-v1)" \
       org.opencontainers.image.version="$VERSION" \
@@ -27,6 +27,8 @@ RUN mkdir -p /usr/local/bin \
 USER 65532:65532
 ENV DATA_DIR=/data
 EXPOSE 18080
+# Optional LAN HTTPS. Publish only on the host's private IP.
+EXPOSE 18443
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
   CMD ["/transfer", "-healthcheck"]
 ENTRYPOINT ["/transfer"]

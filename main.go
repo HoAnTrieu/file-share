@@ -173,7 +173,7 @@ func main() {
 		if err != nil {
 			log.Fatal("LAN HTTPS initialization failed; check clock, CA files and permissions")
 		}
-		urls = append(urls, "https://"+lan.String())
+		urls = append([]string{"https://" + lan.String()}, urls...)
 	}
 	tracker.SetURLs(urls)
 	closeDash, err := dashboard.Serve(cfg.DataDir, tracker)
@@ -218,6 +218,10 @@ func main() {
 	go func() { failed <- hs.Serve(ln) }()
 	if secure != nil {
 		go func() { failed <- secure.ServeTLS(tlsLn, "", "") }()
+		log.Printf("LAN HTTPS: https://%s (publish %s:%d:%d on the Docker host)", lan, lan.Addr(), lan.Port(), lan.Port())
+		log.Printf("Verify and export only the public CA: %s/lan-tls/ca.crt", cfg.DataDir)
+	} else {
+		log.Print("LAN HTTPS off. Use docker-compose.lan.yml with LAN_IP set to the host private IPv4, or configure LAN_HTTPS_URL and its port mapping.")
 	}
 	select {
 	case <-run.Done():

@@ -1,7 +1,7 @@
 services:
   transfer:
     build: .
-    image: transfer:2.0.0-rc.5.2
+    image: transfer:2.0.0-rc.5.3
     container_name: transfer-rc5
     restart: unless-stopped
     read_only: true

@@ -1,4 +1,13 @@
-# TRANSFER.EXE 2.0.0-rc.5.2 (local candidate)
+# TRANSFER.EXE 2.0.0-rc.5.3 (local candidate)
+
+- The sender and receiver show a bilingual first-visit disclaimer. Acceptance
+  is remembered in browser storage for that origin. About and Disclaimer
+  remain available in the footer.
+- Docker: add `docker-compose.lan.yml` to a base Compose file and set `LAN_IP`
+  once. `LAN_PORT` defaults to 18443. Startup logs show the address, mapping
+  and public certificate location. Existing proxy and storage settings remain.
+- Windows: one APPLY for both ports, HTTPS toggle, public CA export and
+  asynchronous clipboard writes.
 
 Docker builds support direct HTTPS over a private IPv4 address. `LAN_HTTPS_URL`
 is empty by default. Enable the matching private port binding and verify the
@@ -62,13 +71,13 @@ stable connection before relying on large transfers.
   paginated (`limit` default 100, cap 200; non-negative `offset`) and returns only
   server-observable metadata. The uploader can still delete its own transfer
   with `X-Write-Token` regardless of the admin setting.
-- **Packaging/runtime**: local image `hoantrieu/file-transfer-exe:2.0.0-rc.5.2`,
+- **Packaging/runtime**: local image `hoantrieu/file-transfer-exe:2.0.0-rc.5.3`,
   pinned single BusyBox runtime, UID/GID
   `65532:65532`, `/data`, port 18080, read-only rootfs, `no-new-privileges`, all
   capabilities dropped, 256 MiB memory limit and 256 pids. Linux dashboard shows
   `e2ee-v1`, wire counters and fixed policy; compression ratio is shown on the
   sender only because the server stores ciphertext. Health reports version
-  `2.0.0-rc.5.2`.
+  `2.0.0-rc.5.3`.
 - **Checks**: release checks cover old-config detection, health/version, bounded
   runtime, old-volume refusal, encrypted traffic/storage/logs, restart persistence,
   disabled/bounded admin, Compose config and disposable local Docker. Large 10 GiB

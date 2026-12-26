@@ -1,6 +1,6 @@
 # DEPLOY.md - Docker on Ubuntu Server (rc.5 release candidate)
 
-**Local build:** `hoantrieu/file-transfer-exe:2.0.0-rc.5.2` (Linux/amd64).
+**Local build:** `hoantrieu/file-transfer-exe:2.0.0-rc.5.3` (Linux/amd64).
 This candidate is unpublished. Build it on the target Docker daemon first.
 The 10 GiB CasaOS/Tunnel test is still pending for this version.
 
@@ -70,7 +70,29 @@ No CA is created in disabled mode. Use a stable private IPv4 address on the
 Docker host. The port must be 1024–65535 and distinct from the HTTP port.
 Do not include credentials, a path, trailing slash, query or fragment.
 
-1. In the existing Compose service, keep the current HTTP mapping, environment
+1. **Compose shortcut (rc.5.3):** add these lines to the project's `.env`,
+   using the private IPv4 of the CasaOS host. Keep existing settings. Omit
+   `LAN_PORT` for the default. This override generates the URL and matching
+   port binding from these two values.
+
+   ```dotenv
+   LAN_IP=192.168.1.61
+   LAN_PORT=18443
+   ```
+
+   ```bash
+   docker compose -f docker-compose.casaos.yml -f docker-compose.lan.yml config
+   ```
+
+   Check the resolved ports and data path locally (the output can contain
+   secrets). For a new installation with the image already loaded, use the
+   same command with `up -d` in place of `config`. On an existing installation,
+   use the original project and base file to keep mounts, tokens and tunnel
+   settings. Check `docker logs transfer-rc5` for the LAN URL. Continue with
+   the binding checks below and step 2. To disable, recreate without the
+   override and keep the base `LAN_HTTPS_URL` empty.
+
+   **Manual alternative for the CasaOS UI:** keep the current HTTP mapping, environment
    and `/data` mount. Enable the commented port and set the variable. Replace
    the example IP in **both** places. Example for CasaOS:
 
@@ -199,11 +221,11 @@ database before modifying it**. Links, unfinished uploads and blobs are **not
 migrated**; rc.5 does not open rc.4 volumes for writes, create WAL/blobs in them,
 or upgrade them. Keep the rc.4 volume untouched.
 
-1. Build this candidate from the rc.5.2 source on the CasaOS host:
+1. Build this candidate from the rc.5.3 source on the CasaOS host:
 
    ```bash
    cd /path/to/file-share
-   docker build --build-arg VERSION=2.0.0-rc.5.2 -t hoantrieu/file-transfer-exe:2.0.0-rc.5.2 .
+   docker build --build-arg VERSION=2.0.0-rc.5.3 -t hoantrieu/file-transfer-exe:2.0.0-rc.5.3 .
    ```
 
 2. In CasaOS choose **App Store → Custom Install → Import Compose** (wording may
@@ -231,7 +253,7 @@ or upgrade them. Keep the rc.4 volume untouched.
    ```
 
    The health response reports the exact version, for example
-   `{"status":"ok","version":"2.0.0-rc.5.2"}`. Verify it matches the image you
+   `{"status":"ok","version":"2.0.0-rc.5.3"}`. Verify it matches the image you
    installed. Loopback HTTP is only for local checks; browser transfers on LAN need
    HTTPS.
 
@@ -367,7 +389,7 @@ The homelab/local compose files use container name `transfer-rc5`, a **fresh
 `transfer_rc5_data` volume**, non-root UID/GID `65532:65532`, read-only root
 filesystem, `no-new-privileges`, dropped capabilities, a 256 MB memory limit,
 256 pids, the binary healthcheck, and `restart: unless-stopped`. Pin the
-`2.0.0-rc.5.2` tag; a local build defaults to the same version.
+`2.0.0-rc.5.3` tag; a local build defaults to the same version.
 
 For local loopback testing, `http://localhost:8080` is a trusted secure context.
 For other devices use direct LAN HTTPS or an HTTPS reverse proxy or tunnel.
@@ -382,7 +404,7 @@ for more.
 The pinned BusyBox image runs as UID `65532` without a package manager. The
 container healthcheck executes `/transfer -healthcheck`, not `curl`/`wget`. The
 healthcheck verifies `/api/healthz`; the release check additionally asserts that
-the reported version is `2.0.0-rc.5.2`.
+the reported version is `2.0.0-rc.5.3`.
 
 Cleanup runs at container startup and every 30 minutes: expired transfers,
 incomplete uploads idle for 24 hours, orphan files, and old temp files. Uploads
@@ -532,7 +554,7 @@ to switch; rc.5 never modifies rc.4 storage.
 
 - Runs as non-root UID/GID 65532 with pinned BusyBox `/bin/sh` and no package manager.
 - Healthcheck: `GET /api/healthz` via `/transfer -healthcheck`; version is
-  reported as `2.0.0-rc.5.2` for this candidate.
+  reported as `2.0.0-rc.5.3` for this candidate.
 - `restart: unless-stopped`.
 - `ADMIN_TOKEN` empty disables admin APIs with HTTP 403; when set, use
   `Authorization: Bearer <token>`. `GET /api/admin/uploads` is bounded (default

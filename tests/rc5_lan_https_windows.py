@@ -21,7 +21,7 @@ from cryptography.hazmat.primitives import serialization
 from playwright.sync_api import sync_playwright
 
 ROOT = Path(__file__).resolve().parent.parent
-VERSION = "2.0.0-rc.5.2"
+VERSION = "2.0.0-rc.5.3"
 OPEN = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 

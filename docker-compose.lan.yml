@@ -1,0 +1,7 @@
+# Use as an override alongside one base Compose file. LAN_IP is the host IPv4.
+services:
+  transfer:
+    ports:
+      - "${LAN_IP:?Set LAN_IP to the private host IPv4}:${LAN_PORT:-18443}:${LAN_PORT:-18443}"
+    environment:
+      LAN_HTTPS_URL: "https://${LAN_IP:?Set LAN_IP to the private host IPv4}:${LAN_PORT:-18443}"

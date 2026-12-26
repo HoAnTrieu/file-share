@@ -9,7 +9,7 @@ A Matrix-pixel file transfer server with mandatory browser end-to-end encryption
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-39ff14?style=flat-square" alt="MIT license" /></a>
   <a href="go.mod"><img src="https://img.shields.io/badge/go-1.25-00ADD8?style=flat-square&amp;logo=go&amp;logoColor=white" alt="Go 1.25" /></a>
   <a href="docker-compose.yml"><img src="https://img.shields.io/badge/docker-compose-2496ED?style=flat-square&amp;logo=docker&amp;logoColor=white" alt="Docker Compose" /></a>
-  <a href="RELEASE_NOTES.md"><img src="https://img.shields.io/badge/release-v2.0.0--rc.5.2-39ff14?style=flat-square" alt="v2.0.0-rc.5.2 local candidate" /></a>
+  <a href="RELEASE_NOTES.md"><img src="https://img.shields.io/badge/release-v2.0.0--rc.5.3-39ff14?style=flat-square" alt="v2.0.0-rc.5.3 local candidate" /></a>
 </p>
 
 [Get started](#quick-start) · [See the interface](#screenshots) · [Configure](#configuration) · [Deploy to CasaOS](DEPLOY.md)
@@ -124,14 +124,16 @@ For the **Linux/amd64** candidate image and CasaOS instructions,
 see [`docker-compose.casaos.yml`](docker-compose.casaos.yml) and [`DEPLOY.md`](DEPLOY.md).
 Other architectures can build from source until a multi-arch image is published.
 
-**Direct LAN transfers (Docker, local rc.5.2 build):** set
+**Direct LAN transfers (Docker, local rc.5.3 build):** use the
+`docker-compose.lan.yml` override with `LAN_IP` and optional `LAN_PORT`
+to generate the mapping and URL together. For manual setup, set
 `LAN_HTTPS_URL=https://192.168.1.61:18443` using your private IPv4 address,
 enable the matching host port mapping and trust the verified public CA on
 each device. [Setup and CA verification](DEPLOY.md#direct-lan-https).
 The default is off. LAN links and QR codes use the LAN origin. Port 18080
 continues to serve the existing proxy. Plain HTTP on a LAN IP stays blocked.
 
-The Windows rc.5.2 EXE also supports `LAN_HTTPS_URL` and creates a private CA
+The Windows rc.5.3 EXE has one APPLY button for HTTP and HTTPS, supports `LAN_HTTPS_URL` and creates a private CA
 under its configured data directory. It never changes Windows certificate trust
 or Firewall settings automatically. See
 [`DEPLOY.md`](DEPLOY.md#windows-exe-self-signed-lan-https) for setup.
@@ -330,7 +332,7 @@ tests/           Go + Python rc.5/Playwright and release checks
 docs/            README screenshots, specs, benchmark notes
 main.go          server entry point
 main_windows.go  Windows dashboard
-version.go       build version (default 2.0.0-rc.5.2)
+version.go       build version (default 2.0.0-rc.5.3)
 Dockerfile       multi-stage pinned BusyBox image
 docker-compose.yml
 ```

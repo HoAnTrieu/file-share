@@ -43,7 +43,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 ROOT = Path(__file__).resolve().parent.parent
-VERSION = "2.0.0-rc.5.2"
+VERSION = "2.0.0-rc.5.3"
 RC4_VERSION = "2.0.0-rc.4.0"
 OPEN = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -101,6 +101,7 @@ def check_static(c: Checks) -> None:
         "USER 65532:65532",
         "ENV DATA_DIR=/data",
         "EXPOSE 18080",
+        "EXPOSE 18443",
         "HEALTHCHECK",
         'ENTRYPOINT ["/transfer"]',
         'CMD ["--data", "/data", "--listen", "0.0.0.0:18080"]',
@@ -1055,8 +1056,17 @@ def check_compose_config(d: DockerBackend, c: Checks) -> None:
             RC4_VERSION not in config_text and "transfer-exe-rc4" not in config_text and "transfer_rc4_data" not in config_text,
             f"{name} compose config still mentions rc.4 storage/image",
         )
+    for port in (18443,19443):
+        args = ["compose", "-f", d.path(ROOT / "docker-compose.casaos.yml"),
+                "-f", d.path(ROOT / "docker-compose.lan.yml"), "config", "--format", "json"]
+        env = {"LAN_IP": "192.168.1.61", "LAN_PORT": str(port)}
+        svc = json.loads(d.run(args, env=env).stdout)["services"]["transfer"]
+        c.check(svc["environment"]["LAN_HTTPS_URL"] == f"https://192.168.1.61:{port}", "LAN URL mismatch")
+        c.check(len(svc["ports"]) == 2 and any(
+            p.get("host_ip") == env["LAN_IP"] and int(p["published"]) == p["target"] == port
+            for p in svc["ports"]), "LAN mapping must match host IP and TLS port")
     if not c.failures:
-        c.ok("compose config: all three files validate with rc.5 image, fresh storage and bounded runtime")
+        c.ok("compose config: base files and optional LAN mapping with default and custom ports")
 
 
 def docker_exec(d: DockerBackend, cid: str, *args: str, check: bool = True) -> subprocess.CompletedProcess:
