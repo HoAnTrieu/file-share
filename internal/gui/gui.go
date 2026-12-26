@@ -287,15 +287,9 @@ func urlRow(gtx layout.Context, th *material.Theme, snap status.Snapshot, ui *UI
 		return layout.Dimensions{Size: image.Pt(w, bh)}
 	}
 
-	btn := material.Button(th, &ui.URLBtn, "COPY")
-	btn.Background = colAccent
-	btn.Color = colBg
-	btn.TextSize = unit.Sp(9)
-	btn.Font.Typeface = "Go Mono"
-	btn.CornerRadius = 0
 	bc := gtx
 	bc.Constraints = layout.Constraints{Min: image.Point{}, Max: image.Pt(bw, bh)}
-	btn.Layout(bc)
+	pixelButton(bc, th, &ui.URLBtn, "COPY", true)
 
 	primary := snap.URLs[0]
 	if ui.CopyDone {
@@ -517,6 +511,8 @@ func Run(tracker *status.Tracker, actions Actions, shutdown func()) {
 	var ops op.Ops
 	var cleanRunning, restarting, applying atomic.Bool
 	var changingLAN atomic.Bool
+	var hwnd uintptr
+	var pending copyJob
 
 	applyPort := func() {
 		if actions.ApplyPort == nil || !applying.CompareAndSwap(false, true) {
@@ -563,6 +559,8 @@ func Run(tracker *status.Tracker, actions Actions, shutdown func()) {
 	for {
 		e := w.Event()
 		switch e := e.(type) {
+		case app.Win32ViewEvent:
+			hwnd = e.HWND
 		case app.DestroyEvent:
 			shutdown()
 			return
@@ -592,9 +590,20 @@ func Run(tracker *status.Tracker, actions Actions, shutdown func()) {
 					}
 				}()
 			}
+			select {
+			case err := <-pending:
+				pending = nil
+				if err != nil {
+					tracker.Log("Copy failed. Try COPY again.")
+				} else {
+					ui.CopyUntil = time.Now().Add(1500 * time.Millisecond)
+				}
+			default:
+			}
 			if ui.URLBtn.Clicked(gtx) && len(snap.URLs) > 0 {
-				copyToClipboard(snap.URLs[0])
-				ui.CopyUntil = time.Now().Add(1500 * time.Millisecond)
+				ui.CopyUntil = time.Time{}
+				window, url := hwnd, snap.URLs[0]
+				pending.start(func() error { return copyToClipboard(window, url) })
 			}
 
 			if ev, ok := ui.PortEd.Update(gtx); ok {
