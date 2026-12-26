@@ -97,6 +97,8 @@ def browser_round_trip(ip: str, port: int, leaf: x509.Certificate) -> None:
         try:
             page = browser.new_page()
             page.goto(origin)
+            if page.is_visible("#infoAgree"):
+                page.click("#infoAgree")
             assert page.evaluate("window.isSecureContext && !!crypto.subtle")
             page.set_input_files("#fileInput", {"name": "windows-lan.bin",
                 "mimeType": "application/octet-stream", "buffer": data})
@@ -109,6 +111,8 @@ def browser_round_trip(ip: str, port: int, leaf: x509.Certificate) -> None:
             receiver = browser.new_page()
             receiver.add_init_script("window.showSaveFilePicker = undefined")
             receiver.goto(link)
+            if receiver.is_visible("#infoAgree"):
+                receiver.click("#infoAgree")
             receiver.wait_for_selector("#dlBtn:enabled")
             with receiver.expect_download(timeout=60000) as download:
                 receiver.click("#dlBtn")

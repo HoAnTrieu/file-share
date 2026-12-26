@@ -34,6 +34,8 @@ def transfer(base, path, profile, interrupt, expected):
     ) as ctx:
         page = ctx.new_page()
         page.goto(base)
+        if page.is_visible("#infoAgree"):
+            page.click("#infoAgree")
         page.set_input_files("#fileInput", str(path))
         start = time.monotonic()
         created = []
@@ -82,6 +84,7 @@ def transfer(base, path, profile, interrupt, expected):
           window.savedName = suggestedName;
           return (await navigator.storage.getDirectory()).getFileHandle("out", {create:true});
         }""")
+        page.add_init_script("localStorage.setItem('transfer.terms.v1', 'accepted')")
         receiving = time.monotonic()
         page.goto(url)
         page.wait_for_selector("#dlBtn:enabled")

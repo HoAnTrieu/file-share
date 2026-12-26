@@ -394,6 +394,8 @@ def assert_storage_no_plain_leaks(raw: dict, filename: str, secret: bytes,
 
 
 async def select_file(page, name: str, mime: str, data: bytes) -> None:
+    if await page.is_visible("#infoAgree"):
+        await page.click("#infoAgree")
     await page.evaluate("() => { const el = document.querySelector('#fileInput'); if (el) el.value = ''; }")
     await page.set_input_files("#fileInput", {"name": name, "mimeType": mime, "buffer": data})
     await page.wait_for_function("() => !document.querySelector('#uploadBtn').disabled", timeout=5000)

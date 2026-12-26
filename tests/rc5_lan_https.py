@@ -52,6 +52,8 @@ def round_trip(port, leaf, base):
         try:
             page = browser.new_page()
             page.goto(ORIGIN)
+            if page.is_visible("#infoAgree"):
+                page.click("#infoAgree")
             assert page.evaluate("window.isSecureContext && !!crypto.subtle")
             page.set_input_files("#fileInput", {"name": "lan.bin", "mimeType": "application/octet-stream",
                                                 "buffer": data})
@@ -66,6 +68,8 @@ def round_trip(port, leaf, base):
             receiver = browser.new_page()
             receiver.add_init_script("window.showSaveFilePicker = undefined")
             receiver.goto(link)
+            if receiver.is_visible("#infoAgree"):
+                receiver.click("#infoAgree")
             receiver.wait_for_selector("#dlBtn:enabled")
             with receiver.expect_download() as event:
                 receiver.click("#dlBtn")

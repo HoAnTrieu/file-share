@@ -8,7 +8,9 @@ Trang gửi và nhận giữ nguyên vùng truyền tệp. Chân trang căn gi�
 
 Hai nút tĩnh mở cùng một hộp thoại ở đúng mục đã chọn. Cách này giữ cả hai mục dễ tìm, tiết kiệm chỗ hơn đoạn giới thiệu cố định và tránh chuyển trang khi đang truyền. Không thêm dòng chữ chạy, banner hay bước chấp nhận.
 
-Chỉ hiển thị một ngôn ngữ mỗi lần. Ưu tiên tiếng Việt nếu trình duyệt dùng tiếng Việt, còn lại dùng tiếng Anh. Đặt VI/EN trong hộp thoại, giữ lựa chọn khi mở lại trên trang. Đóng bằng Esc, × hoặc Đóng/Close.
+Chỉ hiển thị một ngôn ngữ mỗi lần. Ưu tiên tiếng Việt nếu trình duyệt dùng tiếng Việt, còn lại dùng tiếng Anh. Đặt VI/EN trong hộp thoại, nhớ lựa chọn trên trình duyệt.
+
+Khi chưa chấp nhận, tự mở miễn trừ ở trang gửi hoặc nhận. Chỉ nút Đồng ý/I agree ghi dấu `transfer.terms.v1` trên trình duyệt theo origin. Nếu từ chối, đóng trang. Khi đã đồng ý, người dùng có thể xem lại bằng hai nút ở chân trang và đóng bằng Esc hoặc ×. Không ghi danh tính hay biên nhận lên máy chủ.
 
 Giới thiệu: homelab phi thương mại, không cần tài khoản, mã hóa đầu cuối trong trình duyệt, máy chủ không đọc được nội dung nếu thiếu khóa; ai có liên kết đầy đủ hoặc QR còn hiệu lực đều có thể tải. Hạn 1, 3 hoặc 7 ngày; hệ thống tự dọn tệp sau khi hết hạn.
 

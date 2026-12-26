@@ -960,6 +960,8 @@ SHORT_META_TIMEOUT_SCRIPT = """
 
 async def make_page(browser, init_scripts: list[str] | None = None):
     context = await browser.new_context()
+    # Exercise returning visitors; rc5_info.py covers explicit first acceptance.
+    await context.add_init_script("localStorage.setItem('transfer.terms.v1', 'accepted')")
     page = await context.new_page()
     logs: list[str] = []
     errors: list[str] = []
