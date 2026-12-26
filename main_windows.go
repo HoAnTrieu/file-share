@@ -108,12 +108,13 @@ func main() {
 	srv := httpx.New(cfg, st, webFS, tracker)
 	ctl := control.New(cfg.Listen, srv.Handler(), tracker, srv.RunCleanup)
 	_ = ctl.Start()
-	lanURL := os.Getenv("LAN_HTTPS_URL")
+	lanURL, fromEnv := os.LookupEnv("LAN_HTTPS_URL")
+	if !fromEnv {
+		lanURL = savedLAN(cfg.DataDir)
+	}
 	var lanMu sync.Mutex
 	var lanListener *lanhttps.Listener
 	startLAN := func() error {
-		lanMu.Lock()
-		defer lanMu.Unlock()
 		if lanListener != nil || lanURL == "" {
 			return nil
 		}
@@ -125,31 +126,34 @@ func main() {
 		return nil
 	}
 	stopLAN := func() error {
-		lanMu.Lock()
-		defer lanMu.Unlock()
 		if lanListener == nil {
 			return nil
 		}
-		if err := lanListener.Shutdown(context.Background()); err != nil {
-			return err
-		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		err := lanListener.Shutdown(ctx)
 		lanListener = nil
-		return nil
+		return err
 	}
-	getLAN := func() *lanhttps.Listener {
-		lanMu.Lock()
-		defer lanMu.Unlock()
-		return lanListener
+	refreshURLs := func() {
+		var urls []string
+		if ctl.Running() {
+			urls = urlsForPortWithLAN(cfg.BaseURL, ctl.Port(), lanListener)
+		} else if lanListener != nil {
+			urls = []string{lanListener.URL()}
+		}
+		tracker.SetURLs(urls)
 	}
 	if err := startLAN(); err != nil {
 		recordLANFailure(tracker, ctl.Running())
-	} else if lan := getLAN(); lan != nil {
+	} else if lan := lanListener; lan != nil {
 		recordLANReady(tracker, ctl.Running(), lan)
+	} else {
+		tracker.Log("ENABLE HTTPS: " + localIP() + ":18443")
 	}
-
+	refreshURLs()
 	if ctl.Running() {
 		p := ctl.Port()
-		tracker.SetURLs(urlsForPortWithLAN(cfg.BaseURL, p, getLAN()))
 		logShare(tracker, p)
 	}
 
@@ -181,8 +185,60 @@ func main() {
 	}()
 
 	go gui.Run(tracker, gui.Actions{
+		LANActive: func() bool {
+			lanMu.Lock()
+			defer lanMu.Unlock()
+			return lanListener != nil
+		},
+		ExportCA: func() error { return revealCA(cfg.DataDir) },
+		ToggleLAN: func() {
+			lanMu.Lock()
+			defer lanMu.Unlock()
+			defer refreshURLs()
+			if lanListener != nil {
+				snap := tracker.Snapshot()
+				if snap.UploadActive+snap.DownloadActive > 0 {
+					tracker.Log("Finish transfers before disabling HTTPS")
+					return
+				}
+				if !fromEnv && saveLAN(cfg.DataDir, "") != nil {
+					tracker.Log("Cannot save HTTPS setting; still enabled")
+					return
+				}
+				lanURL = ""
+				if err := stopLAN(); err != nil {
+					tracker.Log("HTTPS shutdown error")
+					return
+				}
+				tracker.Log("LAN HTTPS disabled")
+			} else {
+				lanURL = os.Getenv("LAN_HTTPS_URL")
+				if lanURL == "" {
+					ip := localIP()
+					if !net.ParseIP(ip).IsPrivate() {
+						tracker.Log("Connect to a private LAN first")
+						return
+					}
+					lanURL = "https://" + ip + ":18443"
+				}
+				if err := startLAN(); err != nil {
+					recordLANFailure(tracker, ctl.Running())
+					tracker.Log("Check LAN IP, port and CA files")
+					return
+				}
+				recordLANReady(tracker, ctl.Running(), lanListener)
+				if !fromEnv && saveLAN(cfg.DataDir, lanURL) != nil {
+					tracker.Log("HTTPS on; could not save preference")
+				}
+			}
+			if fromEnv {
+				tracker.Log("LAN_HTTPS_URL overrides on next launch")
+			}
+		},
 		CurrentPort: func() int { return ctl.Port() },
 		ApplyPort: func(p int) error {
+			lanMu.Lock()
+			defer lanMu.Unlock()
 			if err := ctl.ChangePort(p); err != nil {
 				return err
 			}
@@ -190,11 +246,14 @@ func main() {
 			if err := portcfg.Save(portFile, p); err != nil {
 				tracker.Log("error: save port: " + err.Error())
 			}
-			tracker.SetURLs(urlsForPortWithLAN(cfg.BaseURL, p, getLAN()))
+			refreshURLs()
 			logShare(tracker, p)
 			return nil
 		},
 		Restart: func() error {
+			lanMu.Lock()
+			defer lanMu.Unlock()
+			defer refreshURLs()
 			if err := stopLAN(); err != nil {
 				return err
 			}
@@ -202,20 +261,19 @@ func main() {
 				if startErr := startLAN(); startErr != nil {
 					recordLANFailure(tracker, ctl.Running())
 				}
-				tracker.SetURLs(urlsForPortWithLAN(cfg.BaseURL, ctl.Port(), getLAN()))
 				return err
 			}
 			srv.ResetQueue()
 			if err := startLAN(); err != nil {
 				recordLANFailure(tracker, ctl.Running())
-			} else if lan := getLAN(); lan != nil {
+			} else if lan := lanListener; lan != nil {
 				recordLANReady(tracker, ctl.Running(), lan)
 			}
-			tracker.SetURLs(urlsForPortWithLAN(cfg.BaseURL, ctl.Port(), getLAN()))
 			return nil
 		},
 		Cleanup: func() (storage.CleanupResult, error) { return ctl.Cleanup() },
 	}, func() {
+		lanMu.Lock()
 		_ = stopLAN()
 		ctl.Stop()
 		st.Close()
@@ -227,36 +285,37 @@ func main() {
 func urlsForPort(baseURL string, port int) []string {
 	suffix := ":" + strconv.Itoa(port)
 	urls := make([]string, 0, 3)
-	if baseURL != "" {
+	if strings.HasPrefix(baseURL, "https://") {
 		urls = append(urls, strings.TrimRight(baseURL, "/"))
-	}
-	if ip := localIP(); ip != "" {
-		urls = append(urls, "http://"+ip+suffix)
 	}
 	urls = append(urls, "http://localhost"+suffix)
 	return urls
 }
 
 func urlsForPortWithLAN(baseURL string, port int, lan *lanhttps.Listener) []string {
-	return lanhttps.OriginsWithListener(urlsForPort(baseURL, port), lan)
+	urls := urlsForPort(baseURL, port)
+	if lan != nil {
+		return append([]string{lan.URL()}, urls...)
+	}
+	return urls
 }
 
 func recordLANFailure(tracker *status.Tracker, running bool) {
 	tracker.SetServer(running, fmt.Errorf("LAN HTTPS unavailable"))
-	tracker.Log("error: LAN HTTPS unavailable; check LAN_HTTPS_URL, port and CA files")
+	tracker.Log("HTTPS failed: check LAN IP, port or CA")
 }
 
 func recordLANReady(tracker *status.Tracker, running bool, lan *lanhttps.Listener) {
-	tracker.SetServer(running, nil)
+	if running {
+		tracker.SetServer(true, nil)
+	}
 	tracker.Log("LAN HTTPS: " + lan.URL())
-	tracker.Log("export and trust /data/lan-tls/ca.crt; never share ca.key")
+	tracker.Log("EXPORT CA: verify & trust ca.crt on clients")
+	tracker.Log("Allow HTTPS on private networks only")
 }
 
 func logShare(tracker *status.Tracker, port int) {
-	if ip := localIP(); ip != "" {
-		tracker.Log("share: http://" + ip + ":" + strconv.Itoa(port))
-	}
-	tracker.Log("allow TCP " + strconv.Itoa(port) + " (Private network)")
+	tracker.Log("This PC: http://localhost:" + strconv.Itoa(port))
 }
 
 func portSuffix(listen string) string {

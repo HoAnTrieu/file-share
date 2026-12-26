@@ -6,6 +6,8 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -19,7 +21,7 @@ import (
 func TestURLsForPortWithLANKeepsHTTPAndAddsOnlyStartedHTTPS(t *testing.T) {
 	wantHTTP := urlsForPort("", 18080)
 	got := urlsForPortWithLAN("", 18080, nil)
-	if !reflect.DeepEqual(got, wantHTTP) {
+	if !reflect.DeepEqual(got, wantHTTP) || got[0] != "http://localhost:18080" {
 		t.Fatalf("disabled URLs = %#v, want HTTP URLs %#v", got, wantHTTP)
 	}
 	ip, err := netip.ParseAddr(localIP())
@@ -50,8 +52,42 @@ func TestURLsForPortWithLANKeepsHTTPAndAddsOnlyStartedHTTPS(t *testing.T) {
 	})
 	got = urlsForPortWithLAN("", 18080, lan)
 	wantTLS := "https://" + addr.String()
-	if len(got) != len(wantHTTP)+1 || got[len(got)-1] != wantTLS {
+	if len(got) != len(wantHTTP)+1 || got[0] != wantTLS {
 		t.Fatalf("URLs = %#v", got)
+	}
+}
+
+func TestLANPreferenceAndExport(t *testing.T) {
+	dir := t.TempDir()
+	if savedLAN(dir) != "" {
+		t.Fatal("LAN must be opt-in")
+	}
+	url := "https://" + testWindowsLANAddr(t)
+	if err := saveLAN(dir, url); err != nil || savedLAN(dir) != url {
+		t.Fatal("preference", err)
+	}
+	if err := saveLAN(dir, "https://8.8.8.8:18443"); err == nil {
+		t.Fatal("accepted public address")
+	}
+	if err := saveLAN(dir, ""); err != nil || savedLAN(dir) != "" {
+		t.Fatal("disable", err)
+	}
+	ip := netip.MustParseAddrPort(strings.TrimPrefix(url, "https://")).Addr()
+	if _, err := lanhttps.TLSConfig(dir, ip); err != nil {
+		t.Fatal(err)
+	}
+	out := t.TempDir()
+	if err := exportCA(dir, out); err != nil {
+		t.Fatal(err)
+	}
+	files, err := os.ReadDir(out)
+	if err != nil || len(files) != 1 || files[0].Name() != "ca.crt" {
+		t.Fatal(files, err)
+	}
+	want, _ := os.ReadFile(filepath.Join(dir, "lan-tls", "ca.crt"))
+	got, err := os.ReadFile(filepath.Join(out, "ca.crt"))
+	if err != nil || string(want) != string(got) {
+		t.Fatal("CA mismatch")
 	}
 }
 

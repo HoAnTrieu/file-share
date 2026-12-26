@@ -132,8 +132,18 @@ the key may have leaked. Disabling the port alone leaves trust in place.
 
 ### Windows EXE self-signed LAN HTTPS
 
-The Windows rc.5.2 EXE can create the same private CA automatically. In
-PowerShell, from the folder where the EXE stores its `data` directory:
+In the Windows rc.5.3 EXE, check the LAN address shown in the log and click
+**ENABLE HTTPS** on a trusted private network. **COPY** now copies the HTTPS
+URL. **EXPORT CA** opens a temporary folder containing only the public `ca.crt`.
+Verify and install this certificate on each client as described below.
+The HTTP port editor does not change the HTTPS port (18443). **DISABLE HTTPS**
+keeps the CA for next time. The app remembers the selected address in
+`lan-https.url` under the data directory. If the PC's IP changes, click
+**ENABLE HTTPS** again after the failed start to detect the new IP.
+
+For a custom address or port, set `LAN_HTTPS_URL` in PowerShell before launch.
+An explicit environment value overrides saved settings on each launch;
+GUI changes then apply only to that session. This method also works in rc.5.2:
 
 ```powershell
 $env:LAN_HTTPS_URL = "https://192.168.1.43:18443" # replace with this PC's private IPv4

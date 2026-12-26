@@ -38,9 +38,9 @@ var (
 )
 
 const (
-	LayoutHeightDp = 384
+	LayoutHeightDp = 420
 	clientWidthDp  = 360
-	clientHeightDp = 400
+	clientHeightDp = 436
 )
 
 type Row struct {
@@ -57,10 +57,14 @@ var Rows = []Row{
 	{"url", 123, 30},
 	{"port", 159, 32},
 	{"buttons", 197, 30},
-	{"log", 233, 143},
+	{"https", 233, 30},
+	{"log", 269, 143},
 }
 
 type Actions struct {
+	LANActive   func() bool
+	ToggleLAN   func()
+	ExportCA    func() error
 	CurrentPort func() int
 	ApplyPort   func(port int) error
 	Restart     func() error
@@ -68,11 +72,13 @@ type Actions struct {
 }
 
 type UI struct {
-	URLBtn     widget.Clickable
-	PortEd     widget.Editor
-	ApplyBtn   widget.Clickable
-	CleanBtn   widget.Clickable
-	RestartBtn widget.Clickable
+	LANBtn, ExportBtn     widget.Clickable
+	LANActive, LANEnabled bool
+	URLBtn                widget.Clickable
+	PortEd                widget.Editor
+	ApplyBtn              widget.Clickable
+	CleanBtn              widget.Clickable
+	RestartBtn            widget.Clickable
 
 	CopyDone       bool
 	CopyUntil      time.Time
@@ -121,6 +127,19 @@ func Layout(gtx layout.Context, th *material.Theme, snap status.Snapshot, ui *UI
 		return buttonsRow(c, th, ui)
 	})
 	place(gtx, 10, Rows[7].Y, 340, Rows[7].H, func(c layout.Context) layout.Dimensions {
+		label := "ENABLE HTTPS"
+		if ui.LANActive {
+			label = "DISABLE HTTPS"
+		}
+		place(c, 0, 0, 160, 30, func(b layout.Context) layout.Dimensions {
+			return pixelButton(b, th, &ui.LANBtn, label, ui.LANEnabled)
+		})
+		place(c, 168, 0, 172, 30, func(b layout.Context) layout.Dimensions {
+			return pixelButton(b, th, &ui.ExportBtn, "EXPORT CA", ui.LANEnabled && ui.LANActive)
+		})
+		return layout.Dimensions{Size: c.Constraints.Max}
+	})
+	place(gtx, 10, Rows[8].Y, 340, Rows[8].H, func(c layout.Context) layout.Dimensions {
 		return logBlock(c, th, snap.LogLines)
 	})
 
@@ -327,7 +346,7 @@ func portRow(gtx layout.Context, th *material.Theme, ui *UI) layout.Dimensions {
 	paint.FillShape(gtx.Ops, colPanel, clip.Rect{Min: image.Pt(inset, inset), Max: image.Pt(w-inset, h-inset)}.Op())
 
 	place(gtx, 6, 10, 34, 12, func(c layout.Context) layout.Dimensions {
-		lbl := material.Caption(th, "PORT")
+		lbl := material.Caption(th, "HTTP")
 		lbl.Color = colAccent
 		lbl.TextSize = unit.Sp(9)
 		lbl.Font.Typeface = "Go Mono"
@@ -497,6 +516,7 @@ func Run(tracker *status.Tracker, actions Actions, shutdown func()) {
 
 	var ops op.Ops
 	var cleanRunning, restarting, applying atomic.Bool
+	var changingLAN atomic.Bool
 
 	applyPort := func() {
 		if actions.ApplyPort == nil || !applying.CompareAndSwap(false, true) {
@@ -551,6 +571,27 @@ func Run(tracker *status.Tracker, actions Actions, shutdown func()) {
 			paint.Fill(gtx.Ops, colBg)
 			snap := tracker.Snapshot()
 
+			ui.LANEnabled = actions.ToggleLAN != nil && !changingLAN.Load() && !restarting.Load() && !applying.Load()
+			if ui.LANEnabled && actions.LANActive != nil {
+				ui.LANActive = actions.LANActive()
+			}
+			if ui.LANBtn.Clicked(gtx) && ui.LANEnabled {
+				changingLAN.Store(true)
+				go func() {
+					actions.ToggleLAN()
+					changingLAN.Store(false)
+					w.Invalidate()
+				}()
+			}
+			if ui.ExportBtn.Clicked(gtx) && ui.LANEnabled && ui.LANActive && actions.ExportCA != nil {
+				go func() {
+					if err := actions.ExportCA(); err != nil {
+						tracker.Log("Cannot export ca.crt")
+					} else {
+						tracker.Log("Public ca.crt opened in Explorer")
+					}
+				}()
+			}
 			if ui.URLBtn.Clicked(gtx) && len(snap.URLs) > 0 {
 				copyToClipboard(snap.URLs[0])
 				ui.CopyUntil = time.Now().Add(1500 * time.Millisecond)

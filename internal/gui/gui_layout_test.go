@@ -29,6 +29,8 @@ func newUIForTest() *UI {
 	ui.ApplyEnabled = true
 	ui.CleanEnabled = true
 	ui.RestartEnabled = true
+	ui.LANEnabled = true
+	ui.LANActive = true
 	return ui
 }
 
