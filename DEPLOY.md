@@ -1,8 +1,8 @@
-# DEPLOY.md - Docker on Ubuntu Server (rc.5 release candidate)
+# DEPLOY.md - Docker on Ubuntu Server (TRANSFER.EXE 2.0.0)
 
-**Local build:** `hoantrieu/file-transfer-exe:2.0.0-rc.5.3` (Linux/amd64).
-This candidate is unpublished. Build it on the target Docker daemon first.
-The 10 GiB CasaOS/Tunnel test is still pending for this version.
+**Local build:** `hoantrieu/file-transfer-exe:2.0.0` (Linux/amd64).
+Build it on the target Docker daemon or use the published image tag when
+available. The 10 GiB CasaOS/Tunnel test is not claimed by this release.
 
 ## 1. Install Docker
 
@@ -225,7 +225,7 @@ or upgrade them. Keep the rc.4 volume untouched.
 
    ```bash
    cd /path/to/file-share
-   docker build --build-arg VERSION=2.0.0-rc.5.3 -t hoantrieu/file-transfer-exe:2.0.0-rc.5.3 .
+   docker build --build-arg VERSION=2.0.0 -t hoantrieu/file-transfer-exe:2.0.0 .
    ```
 
 2. In CasaOS choose **App Store → Custom Install → Import Compose** (wording may
@@ -253,7 +253,7 @@ or upgrade them. Keep the rc.4 volume untouched.
    ```
 
    The health response reports the exact version, for example
-   `{"status":"ok","version":"2.0.0-rc.5.3"}`. Verify it matches the image you
+   `{"status":"ok","version":"2.0.0"}`. Verify it matches the image you
    installed. Loopback HTTP is only for local checks; browser transfers on LAN need
    HTTPS.
 
@@ -389,7 +389,7 @@ The homelab/local compose files use container name `transfer-rc5`, a **fresh
 `transfer_rc5_data` volume**, non-root UID/GID `65532:65532`, read-only root
 filesystem, `no-new-privileges`, dropped capabilities, a 256 MB memory limit,
 256 pids, the binary healthcheck, and `restart: unless-stopped`. Pin the
-`2.0.0-rc.5.3` tag; a local build defaults to the same version.
+`2.0.0` tag; a local build defaults to the same version.
 
 For local loopback testing, `http://localhost:8080` is a trusted secure context.
 For other devices use direct LAN HTTPS or an HTTPS reverse proxy or tunnel.
@@ -404,7 +404,7 @@ for more.
 The pinned BusyBox image runs as UID `65532` without a package manager. The
 container healthcheck executes `/transfer -healthcheck`, not `curl`/`wget`. The
 healthcheck verifies `/api/healthz`; the release check additionally asserts that
-the reported version is `2.0.0-rc.5.3`.
+the reported version is `2.0.0`.
 
 Cleanup runs at container startup and every 30 minutes: expired transfers,
 incomplete uploads idle for 24 hours, orphan files, and old temp files. Uploads
@@ -554,7 +554,7 @@ to switch; rc.5 never modifies rc.4 storage.
 
 - Runs as non-root UID/GID 65532 with pinned BusyBox `/bin/sh` and no package manager.
 - Healthcheck: `GET /api/healthz` via `/transfer -healthcheck`; version is
-  reported as `2.0.0-rc.5.3` for this candidate.
+  reported as `2.0.0` for this release.
 - `restart: unless-stopped`.
 - `ADMIN_TOKEN` empty disables admin APIs with HTTP 403; when set, use
   `Authorization: Bearer <token>`. `GET /api/admin/uploads` is bounded (default

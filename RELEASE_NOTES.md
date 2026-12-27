@@ -1,4 +1,19 @@
-# TRANSFER.EXE 2.0.0-rc.5.3 (local candidate)
+# TRANSFER.EXE 2.0.0
+
+This release is for personal Windows and Docker/CasaOS deployments. It keeps
+the one-file, one-link, no-account E2EE workflow and focuses on safe storage
+admission, clear service policy and reproducible deployment. The WSL-oriented
+development line remains separate on `short-time`.
+
+## 2.0.0 Final
+
+- Adds an optional server-wide storage budget with durable admission accounting.
+- Refuses new uploads with HTTP 507 when the configured budget or disk reserve
+  cannot accommodate the transfer; valid unexpired links are not evicted.
+- Keeps rc.5.3 E2EE, queue, resume, expiry and browser behavior compatible.
+- Documents measured rc.5.3 results and their limitations in `README.md`.
+
+## Historical rc.5.3 notes
 
 - The sender and receiver show a bilingual first-visit disclaimer. Acceptance
   is remembered in browser storage for that origin. About and Disclaimer

@@ -9,14 +9,42 @@ A Matrix-pixel file transfer server with mandatory browser end-to-end encryption
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-39ff14?style=flat-square" alt="MIT license" /></a>
   <a href="go.mod"><img src="https://img.shields.io/badge/go-1.25-00ADD8?style=flat-square&amp;logo=go&amp;logoColor=white" alt="Go 1.25" /></a>
   <a href="docker-compose.yml"><img src="https://img.shields.io/badge/docker-compose-2496ED?style=flat-square&amp;logo=docker&amp;logoColor=white" alt="Docker Compose" /></a>
-  <a href="RELEASE_NOTES.md"><img src="https://img.shields.io/badge/release-v2.0.0--rc.5.3-39ff14?style=flat-square" alt="v2.0.0-rc.5.3 local candidate" /></a>
+  <a href="RELEASE_NOTES.md"><img src="https://img.shields.io/badge/release-v2.0.0-39ff14?style=flat-square" alt="TRANSFER.EXE 2.0.0" /></a>
 </p>
 
-[Get started](#quick-start) · [See the interface](#screenshots) · [Configure](#configuration) · [Deploy to CasaOS](DEPLOY.md)
+[Get started](#quick-start) · [See the interface](#screenshots) · [Measured results](#measured-results) · [Configure](#configuration) · [Deploy to CasaOS](DEPLOY.md)
 
 <p align="center">
 <img src="docs/screenshots/web-home-desktop.webp" width="700" alt="TRANSFER.EXE web upload page in the green Matrix theme" />
 </p>
+
+## Measured results
+
+The table below reports the completed **rc.5.3** comparison run from December
+26, 2026 UTC. It used the same seven source files and verified downloaded file
+size and SHA-256. These are observations from one client and route, not a
+speed guarantee or a wire-speed claim.
+
+| Client route to CasaOS | Uploads | Verified downloads | 5 GiB ZIP upload | 5 GiB ZIP download |
+|---|---:|---:|---:|---:|
+| VNPT · public tunnel | 33/33 | 33/33 | 43.85 Mbps | 143.71 Mbps |
+| Viettel · public tunnel | 33/34 | 33/33 | 62.29 Mbps | 86.24 Mbps |
+| Viettel · direct LAN HTTPS | 33/33 | 33/33 | 66.29 Mbps | 88.41 Mbps |
+
+Across the three runs, **99/99 downloaded files matched the source size and
+SHA-256**. The extra Viettel public upload was interrupted by the runner's
+timeout and was rerun successfully; it is not counted as an application
+failure. The LAN run required certificate-verification bypass after the local
+CA was not trusted, so it is a connectivity result, not proof of trusted LAN
+PKI. The AWS/WSL development line is measured separately and is not mixed into
+these rc.5.3 figures.
+
+## WSL development
+
+The `short-time` branch is the WSL-oriented development line. It stays separate
+from the personal/homelab `main` release while its direct AWS test environment
+and short-expiry policy evolve. Its results are not release claims for this
+README.
 
 ## Features
 
@@ -221,6 +249,7 @@ of that response is not a decrypted result.
 | `LAN_HTTPS_URL` | empty | Optional direct Docker listener, e.g. `https://192.168.1.61:18443`. Bind its port on the private host IP and [verify the CA](DEPLOY.md#direct-lan-https). |
 | `MAX_UPLOADS` | `1` | Upload lane capacity, 1–4. |
 | `MAX_DOWNLOADS` | `1` | Download lane capacity, 1–4. |
+| `MAX_STORAGE_BYTES` | unset | Optional server-wide byte budget. `0`/unset disables the budget; a positive integer reserves uploading commitments and counts completed encrypted data. Rejected admissions return HTTP `507`; valid links are not evicted. |
 | `COMPRESS` | `auto` | Browser-side compression policy sent to the client: `off` (RAW), `auto` (keep GZIP only when smaller), `force` (always GZIP). Stored with each upload at creation and fixed for its lifetime. |
 | `ADMIN_TOKEN` | empty | Admin bearer token. **When empty, admin listing and deletion are disabled and return HTTP 403.** Set a strong private token to enable them; send `Authorization: Bearer <token>`. `GET /api/admin/uploads` is bounded and paginated (`limit` default 100, capped at 200; `offset` non-negative) and returns metadata only (no names, manifests, tokens or keys). |
 | `TRUST_PROXY` | `0` | Set `1` behind a reverse proxy to trust `X-Forwarded-For` / `X-Real-IP`. |
@@ -332,7 +361,7 @@ tests/           Go + Python rc.5/Playwright and release checks
 docs/            README screenshots, specs, benchmark notes
 main.go          server entry point
 main_windows.go  Windows dashboard
-version.go       build version (default 2.0.0-rc.5.3)
+version.go        build version (default 2.0.0)
 Dockerfile       multi-stage pinned BusyBox image
 docker-compose.yml
 ```
