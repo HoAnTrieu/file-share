@@ -90,6 +90,6 @@ echo
 echo "Next commands:"
 echo "  docker login"
 echo "  VERSION=${VERSION} PUSH=1 ./release.sh"
-echo "  # on the homelab (DOCKERHUB_USER must be exported there too):"
+echo "  # on the homelab:"
 echo "  docker compose -f docker-compose.homelab.yml pull"
 echo "  docker compose -f docker-compose.homelab.yml up -d"
