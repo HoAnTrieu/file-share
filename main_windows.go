@@ -103,6 +103,15 @@ func main() {
 		app.Main()
 		return
 	}
+	limit, err := config.ParseMaxStorageBytes(os.Getenv("MAX_STORAGE_BYTES"))
+	if err != nil {
+		tracker.SetServer(false, err)
+		tracker.Log("FATAL: " + err.Error())
+		go gui.Run(tracker, gui.Actions{}, func() { os.Exit(1) })
+		app.Main()
+		return
+	}
+	st.SetMaxStorageBytes(limit)
 	defer st.Close()
 
 	srv := httpx.New(cfg, st, webFS, tracker)

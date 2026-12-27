@@ -72,6 +72,10 @@ func (s *Server) createUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	chunk := s.chunkSize()
 	logicalTotal := int64(*req.Count) * int64(chunk)
+	if err := s.st.AdmitTransfer(*req.Count, int64(chunk)); err != nil {
+		insufficientStorage(w)
+		return
+	}
 	if err := s.st.EnsureFreeSpace(logicalTotal); err != nil {
 		insufficientStorage(w)
 		return
@@ -433,8 +437,8 @@ func (s *Server) uploadPart(w http.ResponseWriter, r *http.Request, id string, p
 	}
 	defer func() {
 		m := status.Metrics{
-			WriteNS:        disk.elapsed.Nanoseconds(),
-			ReceiveNS:      body.elapsed.Nanoseconds(),
+			WriteNS:    disk.elapsed.Nanoseconds(),
+			ReceiveNS:  body.elapsed.Nanoseconds(),
 			UploadWire: written,
 		}
 		if r.Header.Get("X-Transfer-Retry") == "1" {

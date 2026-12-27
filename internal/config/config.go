@@ -1,9 +1,21 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"strconv"
 )
+
+func ParseMaxStorageBytes(value string) (int64, error) {
+	if value == "" {
+		return 0, nil
+	}
+	n, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("MAX_STORAGE_BYTES must be a non-negative int64")
+	}
+	return n, nil
+}
 
 type Config struct {
 	DataDir            string

@@ -46,8 +46,46 @@ type Store struct {
 	now      func() time.Time
 	diskFree func(string) (int64, error)
 
-	reserveMu sync.Mutex
-	reserved  int64
+	reserveMu  sync.Mutex
+	reserved   int64
+	budgetMu   sync.Mutex
+	maxStorage int64
+}
+
+// SetMaxStorageBytes enables durable transfer admission when limit is positive.
+func (s *Store) SetMaxStorageBytes(limit int64) { s.maxStorage = limit }
+
+func (s *Store) checkStorageBudget(add int64, chunk int64) error {
+	if s.maxStorage <= 0 {
+		return nil
+	}
+	var used int64
+	if chunk <= 0 {
+		chunk = 4 * 1024 * 1024
+	}
+	if err := s.db.QueryRow(`SELECT COALESCE(SUM(CASE WHEN status='uploading' THEN count * (? + ?) + ? ELSE size + manifest_size END),0) FROM transfers`, chunk, int64(GzipOverhead+EncryptionOverhead), int64(MaxManifestSize)).Scan(&used); err != nil {
+		return err
+	}
+	if used < 0 || add < 0 || used > s.maxStorage || add > s.maxStorage-used {
+		return errors.New("storage budget exceeded")
+	}
+	return nil
+}
+
+func (s *Store) AdmitTransfer(count int, chunk int64) error {
+	s.budgetMu.Lock()
+	defer s.budgetMu.Unlock()
+	if s.maxStorage <= 0 {
+		return nil
+	}
+	if count < 1 || chunk <= 0 || int64(count) > (1<<63-1)/(chunk+int64(GzipOverhead+EncryptionOverhead)) {
+		return errors.New("storage budget exceeded")
+	}
+	add := int64(count)*(chunk+int64(GzipOverhead+EncryptionOverhead)) + int64(MaxManifestSize)
+	if err := s.checkStorageBudget(add, chunk); err != nil {
+		return err
+	}
+	return s.EnsureFreeSpace(add)
 }
 
 func Open(dataDir string, shortExpiry int) (*Store, error) {
