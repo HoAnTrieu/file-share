@@ -603,7 +603,7 @@ async function cancelServerUpload(id, token) {
 
 function retryDelay(result, attempt) {
   const status = result?.status ?? 0;
-  if (status === 507) throw new UploadError("transient", "INSUFFICIENT STORAGE");
+  if (status === 507) throw new UploadError("transient", "SERVER STORAGE LIMIT REACHED (HTTP 507) - KEEP THIS TAB OPEN OR RELOAD TO RESUME");
   if (status === 0 || status === 408 || status === 429 || (status >= 500 && status < 600)) {
     return RETRY_DELAYS_MS[attempt - 1] || 0;
   }
@@ -1550,7 +1550,7 @@ async function createUpload(run, file, meta) {
     if (res.status === 400) throw new UploadError("request", "UPLOAD REQUEST REJECTED");
     if (res.status === 429) throw new UploadError("transient", "RATE LIMITED - TRY AGAIN LATER");
     if (res.status === 503) throw new UploadError("transient", "QUEUE FULL - TRY AGAIN LATER");
-    if (res.status === 507) throw new UploadError("transient", "INSUFFICIENT STORAGE");
+    if (res.status === 507) throw new UploadError("transient", "SERVER STORAGE LIMIT REACHED (HTTP 507) - KEEP THIS TAB OPEN OR RELOAD TO RESUME");
     throw new UploadError("transient", "COULD NOT START UPLOAD");
   }
   const data = res.data;
