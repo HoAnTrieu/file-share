@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -74,6 +75,68 @@ func TestStorageBudgetDisabledAndReadyLifecycleRestart(t *testing.T) {
 	st2.SetAdmissionConfig(MaxManifestSize+1024+GzipOverhead+EncryptionOverhead, 1024)
 	if err := st2.AdmitTransfer(1, 1024); err == nil {
 		t.Fatal("expected persisted transfers to consume budget")
+	}
+}
+
+func TestStorageBudgetPhysicalIncludesExistingUploads(t *testing.T) {
+	st, _ := newTestStore(t, time.Now())
+	chunk := int64(1024)
+	_, _, err := st.CreateTransfer(1, 7, "off")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.SetAdmissionConfig(1<<40, chunk)
+	commit := chunk + GzipOverhead + EncryptionOverhead + MaxManifestSize
+	st.diskFree = func(string) (int64, error) { return FreeSpaceReserve + commit + commit - 1, nil }
+	if err := st.AdmitTransfer(1, chunk); !errors.Is(err, ErrStorageBudget) {
+		t.Fatalf("got %v, want ErrStorageBudget", err)
+	}
+}
+
+func TestStorageBudgetReadyAndDeleteAccounting(t *testing.T) {
+	st, _ := newTestStore(t, time.Now())
+	chunk := int64(1024)
+	tr, _, err := st.CreateTransfer(1, 7, "off")
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest := []byte("m")
+	if err := st.CompleteTransfer(tr.ID, manifest, 100, strings.Repeat("a", 64)); err != nil {
+		t.Fatal(err)
+	}
+	st.SetAdmissionConfig(MaxManifestSize+100+chunk+GzipOverhead+EncryptionOverhead, chunk)
+	if err := st.AdmitTransfer(1, chunk); err == nil {
+		t.Fatal("ready transfer not counted")
+	}
+	// Existing ready links remain accounted until explicit deletion.
+	if err := st.DeleteTransfer(tr.ID); err != nil {
+		t.Fatal(err)
+	}
+	st.SetAdmissionConfig(MaxManifestSize+chunk+GzipOverhead+EncryptionOverhead, chunk)
+	if err := st.AdmitTransfer(1, chunk); err != nil {
+		t.Fatalf("delete did not free budget: %v", err)
+	}
+}
+
+func TestStorageBudgetCleanupFreesStaleUpload(t *testing.T) {
+	now := time.Now()
+	st, _ := newTestStore(t, now)
+	tr, _, err := st.CreateTransfer(1, 7, "off")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.Exec(`UPDATE transfers SET updated_at=? WHERE id=?`, now.Add(-StaleUploadAge-time.Hour).Unix(), tr.ID); err != nil {
+		t.Fatal(err)
+	}
+	st.SetAdmissionConfig(MaxManifestSize+1024+GzipOverhead+EncryptionOverhead, 1024)
+	if err := st.AdmitTransfer(1, 1024); err == nil {
+		t.Fatal("stale commitment not counted before cleanup")
+	}
+	if _, err := st.Cleanup(now); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AdmitTransfer(1, 1024); err != nil {
+		t.Fatalf("cleanup did not free budget: %v", err)
 	}
 }
 

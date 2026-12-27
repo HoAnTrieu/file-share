@@ -92,6 +92,21 @@ func postUploadCount(t *testing.T, ts *httptest.Server, count int) (int, map[str
 	return resp.StatusCode, out
 }
 
+func TestCreateUploadAdmissionReturns507AndReleasesQueue(t *testing.T) {
+	srv, _ := newTestServer(t)
+	srv.cfg.MaxStorageBytes = 1
+	srv.st.SetAdmissionConfig(1, int64(srv.chunkSize()))
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	status, _ := postUploadCount(t, ts, 1)
+	if status != http.StatusInsufficientStorage {
+		t.Fatalf("status=%d, want 507", status)
+	}
+	if got := srv.q.Counts().UploadActive; got != 0 {
+		t.Fatalf("active upload tickets leaked: %d", got)
+	}
+}
+
 func postUpload(t *testing.T, ts *httptest.Server, _ string) (int, map[string]any) {
 	t.Helper()
 	return postUploadCount(t, ts, 1)

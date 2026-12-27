@@ -92,6 +92,10 @@ func (s *Server) createUpload(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.q.Cancel(qs.TicketID)
 		s.syncQueue()
+		if errors.Is(err, storage.ErrStorageBudget) {
+			insufficientStorage(w)
+			return
+		}
 		serverError(w)
 		return
 	}

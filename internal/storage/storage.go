@@ -25,6 +25,7 @@ const (
 
 var ErrInvalidExpiry = errors.New("expiryDays must be 1, 3 or 7")
 var ErrDownloadLimit = errors.New("download limit reached")
+var ErrStorageBudget = errors.New("storage budget or free-space admission denied")
 
 func ValidExpiryDays(d int) bool { return d == 1 || d == 3 || d == 7 }
 
@@ -77,7 +78,7 @@ func (s *Store) checkStorageBudget(add int64, chunk int64) error {
 		return err
 	}
 	if used < 0 || add < 0 || used > s.maxStorage || add > s.maxStorage-used {
-		return errors.New("storage budget exceeded")
+		return fmt.Errorf("%w: storage budget exceeded", ErrStorageBudget)
 	}
 	return nil
 }
@@ -86,14 +87,22 @@ func (s *Store) admitTransferLocked(count int, chunk int64) error {
 	if s.maxStorage <= 0 {
 		return nil
 	}
-	if count < 1 || chunk <= 0 || int64(count) > (1<<63-1)/(chunk+int64(GzipOverhead+EncryptionOverhead)) {
-		return errors.New("storage budget exceeded")
+	overhead := int64(GzipOverhead + EncryptionOverhead)
+	if count < 1 || chunk <= 0 || chunk > (1<<63-1)-overhead {
+		return fmt.Errorf("%w: invalid or overflowing commitment", ErrStorageBudget)
 	}
-	add := int64(count)*(chunk+int64(GzipOverhead+EncryptionOverhead)) + int64(MaxManifestSize)
+	perPart := chunk + overhead
+	if int64(count) > ((1<<63-1)-int64(MaxManifestSize))/perPart {
+		return fmt.Errorf("%w: commitment overflow", ErrStorageBudget)
+	}
+	add := int64(count)*perPart + int64(MaxManifestSize)
 	if err := s.checkStorageBudget(add, chunk); err != nil {
 		return err
 	}
-	return s.ensureFreeSpaceWithAdmission(add)
+	if err := s.ensureFreeSpaceWithAdmission(add, chunk); err != nil {
+		return fmt.Errorf("%w: %v", ErrStorageBudget, err)
+	}
+	return nil
 }
 
 func (s *Store) AdmitTransfer(count int, chunk int64) error {
@@ -102,7 +111,7 @@ func (s *Store) AdmitTransfer(count int, chunk int64) error {
 	return s.admitTransferLocked(count, chunk)
 }
 
-func (s *Store) ensureFreeSpaceWithAdmission(size int64) error {
+func (s *Store) ensureFreeSpaceWithAdmission(size, chunk int64) error {
 	if size <= 0 || s.diskFree == nil {
 		return nil
 	}
@@ -113,9 +122,21 @@ func (s *Store) ensureFreeSpaceWithAdmission(size int64) error {
 	s.reserveMu.Lock()
 	reserved := s.reserved
 	s.reserveMu.Unlock()
-	need := size + FreeSpaceReserve + reserved
-	if need < size || free < need {
-		return fmt.Errorf("not enough free disk space: need %.1f MB, have %.1f MB", float64(need)/(1024*1024), float64(free)/(1024*1024))
+	var committed int64
+	perPart := chunk + int64(GzipOverhead+EncryptionOverhead)
+	if perPart <= 0 {
+		return fmt.Errorf("%w: commitment overflow", ErrStorageBudget)
+	}
+	err = s.db.QueryRow(`SELECT COALESCE(SUM(count * (? + ?) + ?),0) FROM transfers WHERE status='uploading'`, chunk, int64(GzipOverhead+EncryptionOverhead), int64(MaxManifestSize)).Scan(&committed)
+	if err != nil {
+		return err
+	}
+	if committed < 0 || size > (1<<63-1)-FreeSpaceReserve || committed > (1<<63-1)-size-FreeSpaceReserve || reserved > (1<<63-1)-size-FreeSpaceReserve-committed {
+		return fmt.Errorf("%w: free-space requirement overflow", ErrStorageBudget)
+	}
+	need := size + committed + FreeSpaceReserve + reserved
+	if free < need {
+		return fmt.Errorf("%w: not enough free disk space: need %.1f MB, have %.1f MB", ErrStorageBudget, float64(need)/(1024*1024), float64(free)/(1024*1024))
 	}
 	return nil
 }
