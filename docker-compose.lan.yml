@@ -5,3 +5,4 @@ services:
       - "${LAN_IP:?Set LAN_IP to the private host IPv4}:${LAN_PORT:-18443}:${LAN_PORT:-18443}"
     environment:
       LAN_HTTPS_URL: "https://${LAN_IP:?Set LAN_IP to the private host IPv4}:${LAN_PORT:-18443}"
+      MAX_STORAGE_BYTES: "${MAX_STORAGE_BYTES:-}"

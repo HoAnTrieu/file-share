@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Build a release image. Local build + smoke test by default.
 #
-#   DOCKERHUB_USER=alice ./release.sh
-#   DOCKERHUB_USER=alice VERSION=1.2.3 DRY_RUN=1 ./release.sh
-#   DOCKERHUB_USER=alice VERSION=1.2.3 PUSH=1 ./release.sh
+#   ./release.sh
+#   VERSION=2.0.0 DRY_RUN=1 ./release.sh
+#   VERSION=2.0.0 PUSH=1 ./release.sh
 #
 # DRY_RUN=1 (or --dry-run): build locally, smoke test, buildx multi-arch to an
 # OCI tar, and never push. PUSH=1 requires `docker login` first.
@@ -17,13 +17,12 @@ for arg in "$@"; do
   esac
 done
 
-: "${DOCKERHUB_USER:?set DOCKERHUB_USER to your Docker Hub username}"
-VERSION="${VERSION:-$(date +%Y%m%d)}"
-IMAGE="${DOCKERHUB_USER}/transfer-exe"
+VERSION="${VERSION:-2.0.0}"
+IMAGE="${IMAGE:-${DOCKERHUB_USER:-hoantrieu}/file-transfer-exe}"
 PLATFORMS="${PLATFORMS:-linux/amd64,linux/arm64}"
 OUT_DIR="${OUT_DIR:-dist}"
 
-echo "image:     ${IMAGE}:${VERSION} (also :latest)"
+echo "image:     ${IMAGE}:${VERSION}"
 echo "version:   ${VERSION}"
 echo "platforms: ${PLATFORMS}"
 echo "dry-run:   ${DRY_RUN}"
@@ -34,7 +33,6 @@ echo "note:      transfer.port and tests are excluded by .dockerignore"
 docker build \
   --build-arg VERSION="${VERSION}" \
   --tag "${IMAGE}:${VERSION}" \
-  --tag "${IMAGE}:latest" \
   .
 
 # 2. Local smoke test: start the image, wait for the healthcheck, read the
@@ -67,10 +65,9 @@ if [[ "${PUSH:-0}" == "1" ]]; then
     --platform "${PLATFORMS}" \
     --build-arg VERSION="${VERSION}" \
     --tag "${IMAGE}:${VERSION}" \
-    --tag "${IMAGE}:latest" \
     --push \
     .
-  echo "Pushed ${IMAGE}:${VERSION} and ${IMAGE}:latest"
+  echo "Pushed ${IMAGE}:${VERSION}"
 elif [[ "${DRY_RUN}" == "1" ]]; then
   mkdir -p "${OUT_DIR}"
   OUT="${OUT_DIR}/transfer-exe-${VERSION}.tar"
@@ -78,7 +75,6 @@ elif [[ "${DRY_RUN}" == "1" ]]; then
     --platform "${PLATFORMS}" \
     --build-arg VERSION="${VERSION}" \
     --tag "${IMAGE}:${VERSION}" \
-    --tag "${IMAGE}:latest" \
     --output "type=oci,dest=${OUT}" \
     .
   ls -lh "${OUT}"
@@ -87,13 +83,13 @@ else
   echo
   echo "Built locally. To publish:"
   echo "  docker login"
-  echo "  DOCKERHUB_USER=${DOCKERHUB_USER} VERSION=${VERSION} PUSH=1 ./release.sh"
+  echo "  VERSION=${VERSION} PUSH=1 ./release.sh"
 fi
 
 echo
 echo "Next commands:"
 echo "  docker login"
-echo "  DOCKERHUB_USER=${DOCKERHUB_USER} VERSION=${VERSION} PUSH=1 ./release.sh"
+echo "  VERSION=${VERSION} PUSH=1 ./release.sh"
 echo "  # on the homelab (DOCKERHUB_USER must be exported there too):"
 echo "  docker compose -f docker-compose.homelab.yml pull"
 echo "  docker compose -f docker-compose.homelab.yml up -d"

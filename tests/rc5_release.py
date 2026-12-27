@@ -43,7 +43,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 ROOT = Path(__file__).resolve().parent.parent
-VERSION = "2.0.0-rc.5.3"
+VERSION = "2.0.0"
 RC4_VERSION = "2.0.0-rc.4.0"
 OPEN = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 

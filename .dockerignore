@@ -4,6 +4,12 @@
 data
 data-*
 tests
+benchmarks
+benchmark
+bench
+personal
+personal-data
+*.personal.*
 understand
 transfer.exe
 transfer-linux
