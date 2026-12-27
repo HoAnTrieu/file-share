@@ -20,6 +20,7 @@ import (
 	"transfer/internal/config"
 	"transfer/internal/dashboard"
 	"transfer/internal/httpx"
+	"transfer/internal/lanhttps"
 	"transfer/internal/status"
 	"transfer/internal/storage"
 )
@@ -127,43 +128,71 @@ func main() {
 		AdminToken:         *adminToken,
 		ShortExpirySeconds: *shortExpiry,
 		ChunkSize:          4 * 1024 * 1024,
-		MaxUploadSize:      10 * 1024 * 1024 * 1024,
-		DefaultExpiryDays:  7,
 		TrustProxy:         os.Getenv("TRUST_PROXY") == "1",
 		MaxUploads:         config.EnvInt("MAX_UPLOADS", 1, 1, 4),
 		MaxDownloads:       config.EnvInt("MAX_DOWNLOADS", 1, 1, 4),
 		Version:            version,
-		CompressionMode:    os.Getenv("COMPRESS"),
+		CompressionMode:    config.CompressionMode(os.LookupEnv("COMPRESS")),
+	}
+	var err error
+	cfg.MaxStorageBytes, err = config.ParseMaxStorageBytes(os.Getenv("MAX_STORAGE_BYTES"))
+	if err != nil {
+		log.Fatal(err)
 	}
 
+	lan, err := lanhttps.Parse(os.Getenv("LAN_HTTPS_URL"))
+	if err != nil {
+		log.Fatal(err)
+	}
 	st, err := storage.Open(cfg.DataDir, cfg.ShortExpirySeconds)
 	if err != nil {
 		log.Fatal(err)
 	}
+	st.SetAdmissionConfig(cfg.MaxStorageBytes, int64(cfg.ChunkSize))
 	defer st.Close()
 
 	tracker := status.New()
+	var urls []string
 	if cfg.BaseURL != "" {
-		tracker.SetURLs([]string{strings.TrimRight(cfg.BaseURL, "/")})
+		urls = append(urls, strings.TrimRight(cfg.BaseURL, "/"))
 	} else if _, p, err := net.SplitHostPort(cfg.Listen); err == nil {
-		tracker.SetURLs([]string{"http://localhost:" + p + " (inside container; use server IP from LAN)"})
+		urls = append(urls, "http://localhost:"+p+" (inside container)")
 	}
 	srv := httpx.New(cfg, st, webFS, tracker)
+	handler := srv.Handler()
+	hs := newHTTPServer(cfg.Listen, handler)
+	ln, err := net.Listen("tcp", cfg.Listen)
+	if err != nil {
+		log.Fatal(err)
+	}
+	var secure *http.Server
+	var tlsLn net.Listener
+	if lan.IsValid() {
+		// Docker publishes the port on the host's private IP. That IP does
+		// not belong to the container's network namespace.
+		secure = newHTTPServer(":"+strconv.Itoa(int(lan.Port())), lanhttps.Wrap(lan, handler))
+		tlsLn, err = net.Listen("tcp4", secure.Addr)
+		if err != nil {
+			log.Fatal("cannot bind LAN HTTPS port; choose a free port distinct from HTTP")
+		}
+		secure.TLSConfig, err = lanhttps.TLSConfig(cfg.DataDir, lan.Addr())
+		if err != nil {
+			log.Fatal("LAN HTTPS initialization failed; check clock, CA files and permissions")
+		}
+		urls = append([]string{"https://" + lan.String()}, urls...)
+	}
+	tracker.SetURLs(urls)
 	closeDash, err := dashboard.Serve(cfg.DataDir, tracker)
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer closeDash()
-	log.Printf("transfer listening on http://%s", cfg.Listen)
-	log.Printf("data dir: %s", cfg.DataDir)
-	if cfg.BaseURL != "" {
-		log.Printf("base url: %s", cfg.BaseURL)
-	}
+	log.Printf("transfer %s (e2ee-v1) listening on http://%s", cfg.Version, cfg.Listen)
 
 	cleanup := func() {
 		res, err := srv.RunCleanup()
 		if err != nil {
-			log.Printf("cleanup error: %v", err)
+			log.Print("cleanup failed")
 			return
 		}
 		if res.Total() > 0 {
@@ -188,26 +217,41 @@ func main() {
 		}
 	}()
 
-	hs := &http.Server{Addr: cfg.Listen, Handler: srv.Handler(),
-		ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second, MaxHeaderBytes: 1 << 20}
-	ln, err := net.Listen("tcp", cfg.Listen)
-	if err != nil {
-		log.Fatal(err)
-	}
+	run, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	tracker.SetServer(true, nil)
-	go func() {
-		sig := make(chan os.Signal, 1)
-		signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
-		<-sig
-		log.Printf("shutting down")
-		tracker.SetServer(false, nil)
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = hs.Shutdown(ctx)
-	}()
-	if err := hs.Serve(ln); err != nil && err != http.ErrServerClosed {
-		log.Fatal(err)
+	failed := make(chan error, 2)
+	go func() { failed <- hs.Serve(ln) }()
+	if secure != nil {
+		go func() { failed <- secure.ServeTLS(tlsLn, "", "") }()
+		log.Printf("LAN HTTPS: https://%s (publish %s:%d:%d on the Docker host)", lan, lan.Addr(), lan.Port(), lan.Port())
+		log.Printf("Verify and export only the public CA: %s/lan-tls/ca.crt", cfg.DataDir)
+	} else {
+		log.Print("LAN HTTPS off. Use docker-compose.lan.yml with LAN_IP set to the host private IPv4, or configure LAN_HTTPS_URL and its port mapping.")
 	}
+	select {
+	case <-run.Done():
+	case err := <-failed:
+		log.Fatalf("listener failed: %v", err)
+	}
+	log.Print("shutting down")
+	tracker.SetServer(false, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if secure != nil {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = secure.Shutdown(ctx)
+		}()
+		defer func() { <-done }()
+	}
+	_ = hs.Shutdown(ctx)
+}
+
+func newHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{Addr: addr, Handler: handler,
+		ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second, MaxHeaderBytes: 1 << 20}
 }
 
 // terminalOutput prevents escape sequences in piped output and CasaOS logs.

@@ -22,11 +22,11 @@ function wire(page, label) {
   page.on('console', m => { if (m.type() === 'error') errors.push(`${label} CONSOLE: ${m.text()}`); });
 }
 
-async function startUpload(page, file) {
+async function startUpload(page, file, gate) {
   await page.goto(BASE, { waitUntil: 'load' });
   await page.waitForTimeout(300);
   await page.route('**/api/uploads/*/parts/*', async route => {
-    await new Promise(r => setTimeout(r, 2000));
+    await gate;
     await route.continue();
   });
   await page.setInputFiles('#fileInput', file);
@@ -54,11 +54,14 @@ async function startUpload(page, file) {
     [path.basename(f3)]: sha(fs.readFileSync(f3)),
   };
 
-  const r1 = await startUpload(p1, f1);
+  let releaseFirst, releaseSecond;
+  const first = new Promise(resolve => { releaseFirst = resolve; });
+  const second = new Promise(resolve => { releaseSecond = resolve; });
+  const r1 = await startUpload(p1, f1, first);
   console.log('p1 create:', r1.status, r1.json.queue.state);
   if (r1.status !== 201 || r1.json.queue.state !== 'active') throw new Error('p1 not active');
 
-  const r2 = await startUpload(p2, f2);
+  const r2 = await startUpload(p2, f2, second);
   console.log('p2 create:', r2.status, r2.json.queue.state, 'pos', r2.json.queue.position);
   const r3 = await startUpload(p3, f3);
   console.log('p3 create:', r3.status, r3.json.queue.state, 'pos', r3.json.queue.position);
@@ -68,6 +71,7 @@ async function startUpload(page, file) {
   await p3.locator('#queuePanel').waitFor({ state: 'visible' });
   console.log('p2 title:', await p2.title(), '|', await p2.textContent('#queueRank'));
   console.log('p3 title:', await p3.title(), '|', await p3.textContent('#queueRank'));
+  await p3.waitForFunction(() => document.title.startsWith('[#3]'));
   const t2 = await p2.title(), t3 = await p3.title();
   if (!t2.startsWith('[#2]')) throw new Error('p2 title: ' + t2);
   if (!t3.startsWith('[#3]')) throw new Error('p3 title: ' + t3);
@@ -94,11 +98,14 @@ async function startUpload(page, file) {
   console.log('p2 poll failure shown:', await p2.textContent('#queueMsg'));
   await p2.unroute('**/api/queue/*');
 
+  releaseFirst();
   await p1.locator('#shareCard').waitFor({ state: 'visible', timeout: 30000 });
   console.log('p1 done');
   await p2.locator('#queuePanel').waitFor({ state: 'hidden', timeout: 15000 });
   console.log('p2 active title:', await p2.title());
+  await p3.waitForFunction(() => document.title.startsWith('[#2]'));
   const p3rank = await p3.textContent('#queueRank');
+  releaseSecond();
   console.log('p3 moved to:', p3rank);
   if (!p3rank.includes('you are #2')) throw new Error('p3 did not move up: ' + p3rank);
 

@@ -89,10 +89,13 @@ func (c *Controller) ChangePort(port int) error {
 		c.mu.Unlock()
 		return ErrInvalidPort
 	}
-	addr := "0.0.0.0:" + strconv.Itoa(port)
-
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	host, _, err := net.SplitHostPort(c.addr)
+	if err != nil {
+		return err
+	}
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
 	if c.running && c.addr == addr {
 		if c.tracker != nil {
 			c.tracker.SetServer(true, nil)
@@ -134,15 +137,6 @@ func (c *Controller) Addr() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.addr
-}
-
-func (c *Controller) ListenAddr() string {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.ln != nil {
-		return c.ln.Addr().String()
-	}
-	return ""
 }
 
 func (c *Controller) Running() bool {

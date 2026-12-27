@@ -76,13 +76,26 @@ async function prepare(page) {
   await openDownload(p2, transfers[1]);
   await openDownload(p3, transfers[2]);
 
+  // Hold the real reservation until both waiters are visible. Chromium can
+  // buffer an entire native download before CDP throttling takes effect.
+  let release, reserved;
+  const gate = new Promise(resolve => { release = resolve; });
+  const ready = new Promise(resolve => { reserved = resolve; });
+  await p1.route('**/api/downloads/*/queue', async route => {
+    const response = await route.fetch();
+    reserved(response.status());
+    await gate;
+    await route.fulfill({response});
+  });
   const d1P = p1.waitForEvent('download', { timeout: 90000 });
   await p1.click('#dlBtn');
-  await p1.waitForTimeout(500);
+  if (await ready !== 200) throw new Error('first reservation failed');
   const d2P = p2.waitForEvent('download', { timeout: 90000 });
   await p2.click('#dlBtn');
+  await p2.waitForFunction(() => document.title.startsWith('[#2]'));
   const d3P = p3.waitForEvent('download', { timeout: 90000 });
   await p3.click('#dlBtn');
+  await p3.waitForFunction(() => document.title.startsWith('[#3]'));
 
   await p2.locator('#queuePanel').waitFor({ state: 'visible', timeout: 10000 });
   await p3.locator('#queuePanel').waitFor({ state: 'visible', timeout: 10000 });
@@ -93,6 +106,7 @@ async function prepare(page) {
   await p2.screenshot({ path: path.join(OUT, 'audit_queue_download_desktop.png'), fullPage: true });
   await p3.screenshot({ path: path.join(OUT, 'audit_queue_download_mobile.png'), fullPage: true });
 
+  release();
   const d1 = await d1P;
   const f1 = path.join(TMP, 'queue-down-1.got'); await d1.saveAs(f1);
   console.log('d1 hash:', sha(fs.readFileSync(f1)) === transfers[0].hash);
