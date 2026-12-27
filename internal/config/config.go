@@ -32,6 +32,7 @@ type Config struct {
 	MaxDownloads    int
 	Version         string
 	CompressionMode string // off, auto or force
+	MaxStorageBytes int64
 }
 
 // CompressionMode defaults to auto only when COMPRESS wasn't supplied.

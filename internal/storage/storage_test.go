@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -19,6 +20,61 @@ func newTestStore(t *testing.T, now time.Time) (*Store, string) {
 	st.now = func() time.Time { return now }
 	t.Cleanup(func() { st.Close() })
 	return st, dir
+}
+
+func TestStorageBudgetConcurrentAdmission(t *testing.T) {
+	st, _ := newTestStore(t, time.Now())
+	chunk := int64(1024)
+	commit := int64(1024+GzipOverhead+EncryptionOverhead) + MaxManifestSize
+	st.SetAdmissionConfig(commit, chunk)
+	var wg sync.WaitGroup
+	results := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _, err := st.CreateTransferAdmitted(st.NewID(), 1, 7, "off", chunk)
+			results <- err
+		}()
+	}
+	wg.Wait()
+	close(results)
+	accepted := 0
+	for err := range results {
+		if err == nil {
+			accepted++
+		}
+	}
+	if accepted != 1 {
+		t.Fatalf("accepted %d admissions, want one", accepted)
+	}
+}
+
+func TestStorageBudgetDisabledAndReadyLifecycleRestart(t *testing.T) {
+	now := time.Now()
+	st, dir := newTestStore(t, now)
+	if _, _, err := st.CreateTransfer(1, 7, "off"); err != nil {
+		t.Fatal(err)
+	}
+	st.SetAdmissionConfig(1, 1024)
+	// Disabled admission accepts transfers regardless of configured estimate.
+	st.SetAdmissionConfig(0, 1024)
+	if _, _, err := st.CreateTransfer(1, 7, "off"); err != nil {
+		t.Fatal(err)
+	}
+	// Re-open verifies persisted uploading commitments survive process restart.
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st2, err := Open(dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Close()
+	st2.SetAdmissionConfig(MaxManifestSize+1024+GzipOverhead+EncryptionOverhead, 1024)
+	if err := st2.AdmitTransfer(1, 1024); err == nil {
+		t.Fatal("expected persisted transfers to consume budget")
+	}
 }
 
 func addPartFile(t *testing.T, st *Store, id string, n int, size int64) string {

@@ -83,6 +83,22 @@ func (s *Store) CreateTransfer(count, expiryDays int, mode string) (*Transfer, s
 func (s *Store) CreateTransferWithID(id string, count, expiryDays int, mode string) (*Transfer, string, error) {
 	s.budgetMu.Lock()
 	defer s.budgetMu.Unlock()
+	if err := s.admitTransferLocked(count, s.budgetChunk); err != nil {
+		return nil, "", err
+	}
+	return s.createTransferWithIDLocked(id, count, expiryDays, mode, s.budgetChunk)
+}
+
+func (s *Store) CreateTransferAdmitted(id string, count, expiryDays int, mode string, chunk int64) (*Transfer, string, error) {
+	s.budgetMu.Lock()
+	defer s.budgetMu.Unlock()
+	if err := s.admitTransferLocked(count, chunk); err != nil {
+		return nil, "", err
+	}
+	return s.createTransferWithIDLocked(id, count, expiryDays, mode, chunk)
+}
+
+func (s *Store) createTransferWithIDLocked(id string, count, expiryDays int, mode string, chunk int64) (*Transfer, string, error) {
 	if !ValidExpiryDays(expiryDays) {
 		return nil, "", ErrInvalidExpiry
 	}
@@ -91,10 +107,6 @@ func (s *Store) CreateTransferWithID(id string, count, expiryDays int, mode stri
 	}
 	if !isTransferID(id) {
 		return nil, "", errors.New("invalid transfer id")
-	}
-	add := int64(count)*(4*1024*1024+int64(GzipOverhead+EncryptionOverhead)) + int64(MaxManifestSize)
-	if err := s.checkStorageBudget(add, 4*1024*1024); err != nil {
-		return nil, "", err
 	}
 	token, err := newWriteToken()
 	if err != nil {

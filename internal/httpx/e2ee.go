@@ -72,13 +72,11 @@ func (s *Server) createUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	chunk := s.chunkSize()
 	logicalTotal := int64(*req.Count) * int64(chunk)
-	if err := s.st.AdmitTransfer(*req.Count, int64(chunk)); err != nil {
-		insufficientStorage(w)
-		return
-	}
-	if err := s.st.EnsureFreeSpace(logicalTotal); err != nil {
-		insufficientStorage(w)
-		return
+	if s.cfg.MaxStorageBytes <= 0 {
+		if err := s.st.EnsureFreeSpace(logicalTotal); err != nil {
+			insufficientStorage(w)
+			return
+		}
 	}
 	id := s.st.NewID()
 	qs, err := s.q.AcquireUpload(id, logicalTotal)
@@ -90,7 +88,7 @@ func (s *Server) createUpload(w http.ResponseWriter, r *http.Request) {
 		serverError(w)
 		return
 	}
-	u, token, err := s.st.CreateTransferWithID(id, *req.Count, *req.ExpiryDays, s.cfg.CompressionMode)
+	u, token, err := s.st.CreateTransferAdmitted(id, *req.Count, *req.ExpiryDays, s.cfg.CompressionMode, int64(chunk))
 	if err != nil {
 		s.q.Cancel(qs.TicketID)
 		s.syncQueue()

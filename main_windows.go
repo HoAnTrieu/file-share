@@ -91,6 +91,11 @@ func main() {
 		Version:            version,
 		CompressionMode:    config.CompressionMode(os.LookupEnv("COMPRESS")),
 	}
+	limit, err := config.ParseMaxStorageBytes(os.Getenv("MAX_STORAGE_BYTES"))
+	if err != nil {
+		panic(err)
+	}
+	cfg.MaxStorageBytes = limit
 
 	tracker := status.New()
 
@@ -103,15 +108,7 @@ func main() {
 		app.Main()
 		return
 	}
-	limit, err := config.ParseMaxStorageBytes(os.Getenv("MAX_STORAGE_BYTES"))
-	if err != nil {
-		tracker.SetServer(false, err)
-		tracker.Log("FATAL: " + err.Error())
-		go gui.Run(tracker, gui.Actions{}, func() { os.Exit(1) })
-		app.Main()
-		return
-	}
-	st.SetMaxStorageBytes(limit)
+	st.SetAdmissionConfig(cfg.MaxStorageBytes, int64(cfg.ChunkSize))
 	defer st.Close()
 
 	srv := httpx.New(cfg, st, webFS, tracker)

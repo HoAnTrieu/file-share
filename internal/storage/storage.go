@@ -46,14 +46,24 @@ type Store struct {
 	now      func() time.Time
 	diskFree func(string) (int64, error)
 
-	reserveMu  sync.Mutex
-	reserved   int64
-	budgetMu   sync.Mutex
-	maxStorage int64
+	reserveMu   sync.Mutex
+	reserved    int64
+	budgetMu    sync.Mutex
+	maxStorage  int64
+	budgetChunk int64
 }
 
 // SetMaxStorageBytes enables durable transfer admission when limit is positive.
-func (s *Store) SetMaxStorageBytes(limit int64) { s.maxStorage = limit }
+func (s *Store) SetMaxStorageBytes(limit int64) {
+	s.budgetMu.Lock()
+	s.maxStorage = limit
+	s.budgetMu.Unlock()
+}
+func (s *Store) SetAdmissionConfig(limit, chunk int64) {
+	s.budgetMu.Lock()
+	s.maxStorage, s.budgetChunk = limit, chunk
+	s.budgetMu.Unlock()
+}
 
 func (s *Store) checkStorageBudget(add int64, chunk int64) error {
 	if s.maxStorage <= 0 {
@@ -72,9 +82,7 @@ func (s *Store) checkStorageBudget(add int64, chunk int64) error {
 	return nil
 }
 
-func (s *Store) AdmitTransfer(count int, chunk int64) error {
-	s.budgetMu.Lock()
-	defer s.budgetMu.Unlock()
+func (s *Store) admitTransferLocked(count int, chunk int64) error {
 	if s.maxStorage <= 0 {
 		return nil
 	}
@@ -85,7 +93,31 @@ func (s *Store) AdmitTransfer(count int, chunk int64) error {
 	if err := s.checkStorageBudget(add, chunk); err != nil {
 		return err
 	}
-	return s.EnsureFreeSpace(add)
+	return s.ensureFreeSpaceWithAdmission(add)
+}
+
+func (s *Store) AdmitTransfer(count int, chunk int64) error {
+	s.budgetMu.Lock()
+	defer s.budgetMu.Unlock()
+	return s.admitTransferLocked(count, chunk)
+}
+
+func (s *Store) ensureFreeSpaceWithAdmission(size int64) error {
+	if size <= 0 || s.diskFree == nil {
+		return nil
+	}
+	free, err := s.diskFree(s.dir)
+	if err != nil {
+		return nil
+	}
+	s.reserveMu.Lock()
+	reserved := s.reserved
+	s.reserveMu.Unlock()
+	need := size + FreeSpaceReserve + reserved
+	if need < size || free < need {
+		return fmt.Errorf("not enough free disk space: need %.1f MB, have %.1f MB", float64(need)/(1024*1024), float64(free)/(1024*1024))
+	}
+	return nil
 }
 
 func Open(dataDir string, shortExpiry int) (*Store, error) {

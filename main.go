@@ -134,6 +134,10 @@ func main() {
 		Version:            version,
 		CompressionMode:    config.CompressionMode(os.LookupEnv("COMPRESS")),
 	}
+	cfg.MaxStorageBytes, err = config.ParseMaxStorageBytes(os.Getenv("MAX_STORAGE_BYTES"))
+	if err != nil {
+		log.Fatal(err)
+	}
 
 	lan, err := lanhttps.Parse(os.Getenv("LAN_HTTPS_URL"))
 	if err != nil {
@@ -143,11 +147,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	limit, err := config.ParseMaxStorageBytes(os.Getenv("MAX_STORAGE_BYTES"))
-	if err != nil {
-		log.Fatal(err)
-	}
-	st.SetMaxStorageBytes(limit)
+	st.SetAdmissionConfig(cfg.MaxStorageBytes, int64(cfg.ChunkSize))
 	defer st.Close()
 
 	tracker := status.New()

@@ -51,6 +51,7 @@ func New(cfg config.Config, st *storage.Store, web fs.FS, tracker *status.Tracke
 	if tracker != nil {
 		logf = tracker.Log
 	}
+	st.SetAdmissionConfig(cfg.MaxStorageBytes, int64(cfg.ChunkSize))
 	return &Server{
 		cfg:     cfg,
 		st:      st,
