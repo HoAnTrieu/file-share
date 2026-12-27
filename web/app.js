@@ -1890,15 +1890,17 @@ const muteBtn = document.getElementById("muteBtn");
 function applyVolume() {
   let v = 0.3;
   try { v = parseFloat(localStorage.getItem("volume") || "0.3"); } catch (e) { /* ignore */ }
-  let muted = false;
-  try { muted = localStorage.getItem("muted") === "1"; } catch (e) { /* ignore */ }
+  const muted = AudioEngine.isMuted();
   if (volSlider) volSlider.value = v;
   if (window.AudioEngine && AudioEngine.ctx) {
     if (AudioEngine.musicGain) AudioEngine.musicGain.gain.value = muted ? 0 : v;
     if (AudioEngine.sfxGain) AudioEngine.sfxGain.gain.value = muted ? 0 : Math.min(1, v * 2);
     if (AudioEngine.audioEl) { AudioEngine.audioEl.volume = muted ? 0 : v; AudioEngine.audioEl.muted = muted; }
   }
-  if (muteBtn) muteBtn.textContent = muted ? "MUTED" : "MUTE";
+  if (muteBtn) {
+    muteBtn.textContent = muted ? "MUTED" : "MUTE";
+    muteBtn.setAttribute("aria-label", muted ? "Unmute audio" : "Mute audio");
+  }
 }
 if (volSlider) volSlider.addEventListener("input", () => {
   const v = parseFloat(volSlider.value);
@@ -1906,8 +1908,7 @@ if (volSlider) volSlider.addEventListener("input", () => {
   applyVolume();
 });
 if (muteBtn) muteBtn.addEventListener("click", () => {
-  let muted = false;
-  try { muted = localStorage.getItem("muted") === "1"; } catch (e) { /* ignore */ }
+  const muted = AudioEngine.isMuted();
   try { localStorage.setItem("muted", muted ? "0" : "1"); } catch (e) { /* ignore */ }
   applyVolume();
   if (window.AudioEngine) AudioEngine.sfx("click");

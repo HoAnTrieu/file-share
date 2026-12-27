@@ -25,12 +25,10 @@
   }
 
   function beepOnTurn() {
-    if (!document.hidden) return;
-    let muted = false;
-    try { muted = localStorage.getItem("muted") === "1"; } catch (e) {}
+    if (!document.hidden || !window.AudioEngine || AudioEngine.isMuted()) return;
     let vol = 0.3;
     try { vol = parseFloat(localStorage.getItem("volume") || "0.3"); } catch (e) {}
-    if (!muted && vol > 0 && window.AudioEngine) AudioEngine.sfx("turn");
+    if (vol > 0) AudioEngine.sfx("turn");
   }
 
   function release(ticketId) {

@@ -1,13 +1,17 @@
 // 8-bit audio engine (Web Audio). Procedural, no external files.
 const AudioEngine = {
   ctx: null, musicGain: null, sfxGain: null, timer: null, step: 0, enabled: false, audioEl: null,
+  isMuted() {
+    try { return localStorage.getItem("muted") !== "0"; } catch (e) { return true; }
+  },
   init() {
     if (this.ctx) return;
     const AC = window.AudioContext || window.webkitAudioContext;
     if (!AC) return;
     this.ctx = new AC();
-    this.musicGain = this.ctx.createGain(); this.musicGain.gain.value = 0.05; this.musicGain.connect(this.ctx.destination);
-    this.sfxGain = this.ctx.createGain(); this.sfxGain.gain.value = 0.12; this.sfxGain.connect(this.ctx.destination);
+    const muted = this.isMuted();
+    this.musicGain = this.ctx.createGain(); this.musicGain.gain.value = muted ? 0 : 0.05; this.musicGain.connect(this.ctx.destination);
+    this.sfxGain = this.ctx.createGain(); this.sfxGain.gain.value = muted ? 0 : 0.12; this.sfxGain.connect(this.ctx.destination);
   },
   ensure() { if (!this.ctx) this.init(); if (this.ctx && this.ctx.state === "suspended") this.ctx.resume(); },
   playTone(freq, dur, type, gain, vol) {
@@ -38,15 +42,14 @@ const AudioEngine = {
     this.enabled = true;
     let v = 0.3;
     try { v = parseFloat(localStorage.getItem("volume") || "0.3"); } catch (e) {}
-    let muted = false;
-    try { muted = localStorage.getItem("muted") === "1"; } catch (e) {}
+    const muted = this.isMuted();
     if (this.musicGain) this.musicGain.gain.value = muted ? 0 : v;
     if (this.sfxGain) this.sfxGain.gain.value = muted ? 0 : Math.min(1, v*2);
     // try an optional pre-rendered track first
     const test = new Audio("/assets/bg.mp3");
     test.preload = "auto";
     const onCanPlay = () => {
-      test.loop = true; test.volume = muted ? 0 : v;
+      test.loop = true; test.muted = this.isMuted(); test.volume = v;
       test.play().catch(()=>{ this.startProcedural(); });
       this.audioEl = test;
     };
