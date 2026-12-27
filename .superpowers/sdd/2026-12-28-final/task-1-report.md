@@ -10,6 +10,7 @@ Branch verified: `release/2.0.0-final`.
 - `go vet ./...` — exit 0 after admission fixes.
 - Final `go test ./...` — exit 0.
 - Final `go vet ./...` — exit 0.
+- `go build ./...` — exit 0 (Docker build declaration verified).
 - Tests cover MAX_STORAGE_BYTES parsing for unset, zero, positive, negative, overflow and malformed values. Existing storage and HTTP suites pass.
 
 ## Changes

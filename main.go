@@ -134,6 +134,7 @@ func main() {
 		Version:            version,
 		CompressionMode:    config.CompressionMode(os.LookupEnv("COMPRESS")),
 	}
+	var err error
 	cfg.MaxStorageBytes, err = config.ParseMaxStorageBytes(os.Getenv("MAX_STORAGE_BYTES"))
 	if err != nil {
 		log.Fatal(err)
