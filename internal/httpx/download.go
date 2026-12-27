@@ -153,17 +153,18 @@ func (s *Server) loadDownloadTarget(w http.ResponseWriter, dr downloadRequest) (
 
 func (s *Server) writeDownloadInfo(w http.ResponseWriter, target *downloadTarget) {
 	u := target.u
-	writeJSON(w, 200, map[string]any{
+	info := map[string]any{
 		"version":       storage.E2EEVersion,
 		"id":            u.ID,
 		"count":         u.Count,
 		"size":          u.Size,
 		"etag":          target.etag,
 		"expiresAt":     u.ExpiresAt,
-		"expiryDays":    u.ExpiryDays,
 		"downloads":     u.DownloadCount,
 		"downloadLimit": u.DownloadLimit,
-	})
+	}
+	setExpiryUnit(info, u.ExpiryDays, u.ExpiryHours)
+	writeJSON(w, 200, info)
 }
 
 func (s *Server) writeDownloadManifest(w http.ResponseWriter, r *http.Request, target *downloadTarget) {

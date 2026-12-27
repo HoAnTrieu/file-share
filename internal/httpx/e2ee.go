@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -21,9 +22,10 @@ import (
 // --- upload API (e2ee-v1) ---
 
 type createUploadReq struct {
-	Version    string `json:"version"`
-	Count      *int   `json:"count"`
-	ExpiryDays *int   `json:"expiryDays"`
+	Version     string `json:"version"`
+	Count       *int   `json:"count"`
+	ExpiryDays  *int   `json:"expiryDays"`
+	ExpiryHours *int   `json:"expiryHours"`
 }
 
 func (s *Server) handleUploads(w http.ResponseWriter, r *http.Request) {
@@ -66,11 +68,24 @@ func (s *Server) createUpload(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, "bad_request", "count must be between 1 and 2560", 400)
 		return
 	}
-	if req.ExpiryDays == nil || !storage.ValidExpiryDays(*req.ExpiryDays) {
+	policy := policyFor(s.cfg)
+	chunk := s.chunkSize()
+	create := s.st.CreateTransferWithID
+	expiry := req.ExpiryDays
+	if len(policy.ExpiryHours) > 0 {
+		if int64(*req.Count)*int64(chunk) > policy.MaxFileBytes {
+			jsonErr(w, "bad_request", "file exceeds upload policy", 400)
+			return
+		}
+		if req.ExpiryDays != nil || req.ExpiryHours == nil || !slices.Contains(policy.ExpiryHours, *req.ExpiryHours) {
+			jsonErr(w, "bad_request", "invalid expiryHours", 400)
+			return
+		}
+		create, expiry = s.st.CreateE2EEHours, req.ExpiryHours
+	} else if req.ExpiryHours != nil || req.ExpiryDays == nil || !storage.ValidExpiryDays(*req.ExpiryDays) {
 		jsonErr(w, "bad_request", "expiryDays must be 1, 3 or 7", 400)
 		return
 	}
-	chunk := s.chunkSize()
 	logicalTotal := int64(*req.Count) * int64(chunk)
 	if err := s.st.EnsureFreeSpace(logicalTotal); err != nil {
 		insufficientStorage(w)
@@ -86,7 +101,7 @@ func (s *Server) createUpload(w http.ResponseWriter, r *http.Request) {
 		serverError(w)
 		return
 	}
-	u, token, err := s.st.CreateTransferWithID(id, *req.Count, *req.ExpiryDays, s.cfg.CompressionMode)
+	u, token, err := create(id, *req.Count, *expiry, s.cfg.CompressionMode)
 	if err != nil {
 		s.q.Cancel(qs.TicketID)
 		s.syncQueue()
@@ -433,8 +448,8 @@ func (s *Server) uploadPart(w http.ResponseWriter, r *http.Request, id string, p
 	}
 	defer func() {
 		m := status.Metrics{
-			WriteNS:        disk.elapsed.Nanoseconds(),
-			ReceiveNS:      body.elapsed.Nanoseconds(),
+			WriteNS:    disk.elapsed.Nanoseconds(),
+			ReceiveNS:  body.elapsed.Nanoseconds(),
 			UploadWire: written,
 		}
 		if r.Header.Get("X-Transfer-Retry") == "1" {
@@ -619,7 +634,7 @@ func (s *Server) completeUpload(w http.ResponseWriter, r *http.Request, id strin
 		}
 		if u2.ManifestSize == int64(len(manifest)) && int64(len(u2.Manifest)) == u2.ManifestSize &&
 			subtle.ConstantTimeCompare(u2.Manifest, manifest) == 1 {
-			writeJSON(w, 200, map[string]any{"uploadId": id, "etag": quoteETag(u2.ETag)})
+			writeCompletion(w, u2)
 			return
 		}
 		jsonErr(w, "conflict", "upload already completed with a different manifest", 409)
@@ -743,10 +758,24 @@ func (s *Server) completeUpload(w http.ResponseWriter, r *http.Request, id strin
 			s.tracker.ClearUploadIf("encrypted transfer")
 		}()
 	}
-	writeJSON(w, 200, map[string]any{
-		"uploadId": id,
-		"etag":     quoteETag(etagHex),
-	})
+	u2.ETag = etagHex
+	if u2.ExpiryHours > 0 {
+		ready, err := s.st.GetTransfer(id)
+		if err != nil {
+			serverError(w)
+			return
+		}
+		u2 = ready
+	}
+	writeCompletion(w, u2)
+}
+
+func writeCompletion(w http.ResponseWriter, u *storage.Transfer) {
+	out := map[string]any{"uploadId": u.ID, "etag": quoteETag(u.ETag)}
+	if u.ExpiryHours > 0 {
+		out["expiresAt"] = u.ExpiresAt
+	}
+	writeJSON(w, 200, out)
 }
 
 func (s *Server) deleteUpload(w http.ResponseWriter, r *http.Request, id string) {

@@ -1,0 +1,20 @@
+{
+	admin off
+}
+
+transfer-aws.mrhattheit.org {
+	bind 0.0.0.0
+	tls /etc/caddy/tls/fullchain.pem /etc/caddy/tls/privkey.pem
+	@admin path /api/admin/*
+	respond @admin 404
+	reverse_proxy 127.0.0.1:18080 {
+		# Overwrite untrusted client values; Go trusts the first XFF address.
+		header_up X-Forwarded-For {http.request.remote.host}
+		header_up X-Real-IP {http.request.remote.host}
+	}
+}
+
+http://transfer-aws.mrhattheit.org {
+	bind 0.0.0.0
+	redir https://transfer-aws.mrhattheit.org{uri} permanent
+}

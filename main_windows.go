@@ -93,6 +93,13 @@ func main() {
 	}
 
 	tracker := status.New()
+	if err := cfg.LoadUploadPolicy(); err != nil {
+		tracker.SetServer(false, err)
+		tracker.Log("FATAL: " + err.Error())
+		go gui.Run(tracker, gui.Actions{}, func() { os.Exit(1) })
+		app.Main()
+		return
+	}
 
 	st, err := storage.Open(cfg.DataDir, cfg.ShortExpirySeconds)
 	if err != nil {

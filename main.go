@@ -134,6 +134,9 @@ func main() {
 		Version:            version,
 		CompressionMode:    config.CompressionMode(os.LookupEnv("COMPRESS")),
 	}
+	if err := cfg.LoadUploadPolicy(); err != nil {
+		log.Fatal(err)
+	}
 
 	lan, err := lanhttps.Parse(os.Getenv("LAN_HTTPS_URL"))
 	if err != nil {

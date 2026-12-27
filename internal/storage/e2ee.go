@@ -41,6 +41,7 @@ type Transfer struct {
 	CompressionMode string
 	Count           int
 	ExpiryDays      int
+	ExpiryHours     int
 	CreatedAt       int64
 	UpdatedAt       int64
 	ExpiresAt       int64
@@ -75,7 +76,6 @@ func hashToken(token string) string {
 	sum := sha256.Sum256([]byte(token))
 	return hex.EncodeToString(sum[:])
 }
-
 
 func (s *Store) CreateTransfer(count, expiryDays int, mode string) (*Transfer, string, error) {
 	return s.CreateTransferWithID(s.NewID(), count, expiryDays, mode)
@@ -133,7 +133,38 @@ func (s *Store) CreateTransferWithID(id string, count, expiryDays int, mode stri
 	return t, token, nil
 }
 
-const transferColumns = `id,token_hash,compression_mode,count,expiry_days,created_at,updated_at,expires_at,status,manifest,manifest_size,size,etag,download_count,download_limit`
+// CreateE2EEHours creates an hour-policy transfer with the caller's ID.
+func (s *Store) CreateE2EEHours(id string, count, hours int, mode string) (*Transfer, string, error) {
+	if hours != 1 && hours != 3 && hours != 5 && hours != 6 && hours != 9 && hours != 12 && hours != 24 && hours != 48 {
+		return nil, "", errors.New("invalid expiryHours")
+	}
+	if !ValidCount(count) {
+		return nil, "", ErrInvalidCount
+	}
+	if !isTransferID(id) {
+		return nil, "", errors.New("invalid transfer id")
+	}
+	token, err := newWriteToken()
+	if err != nil {
+		return nil, "", err
+	}
+	now := s.clock().Unix()
+	if mode != "auto" && mode != "force" {
+		mode = "off"
+	}
+	t := &Transfer{ID: id, TokenHash: hashToken(token), CompressionMode: mode, Count: count, ExpiryHours: hours, CreatedAt: now, UpdatedAt: now, ExpiresAt: now + 24*3600, Status: "uploading"}
+	_, err = s.db.Exec(`INSERT INTO transfers(id,token_hash,compression_mode,count,expiry_days,expiry_hours,created_at,updated_at,expires_at,status) VALUES(?,?,?,?,?,?,?,?,?,?)`, id, t.TokenHash, mode, count, 0, hours, now, now, t.ExpiresAt, t.Status)
+	if err != nil {
+		return nil, "", err
+	}
+	if err := s.ensureTransferDir(id); err != nil {
+		_, _ = s.db.Exec(`DELETE FROM transfers WHERE id=?`, id)
+		return nil, "", err
+	}
+	return t, token, nil
+}
+
+const transferColumns = `id,token_hash,compression_mode,count,expiry_days,COALESCE(expiry_hours,0),created_at,updated_at,expires_at,status,manifest,manifest_size,size,etag,download_count,download_limit`
 
 func scanTransfer(scan func(...any) error) (*Transfer, error) {
 	t := &Transfer{}
@@ -141,7 +172,7 @@ func scanTransfer(scan func(...any) error) (*Transfer, error) {
 	var manifestSize, size sql.NullInt64
 	var etag sql.NullString
 	if err := scan(&t.ID, &t.TokenHash, &t.CompressionMode, &t.Count, &t.ExpiryDays,
-		&t.CreatedAt, &t.UpdatedAt, &t.ExpiresAt, &t.Status,
+		&t.ExpiryHours, &t.CreatedAt, &t.UpdatedAt, &t.ExpiresAt, &t.Status,
 		&manifest, &manifestSize, &size, &etag, &t.DownloadCount, &t.DownloadLimit); err != nil {
 		return nil, err
 	}
@@ -186,7 +217,8 @@ func (s *Store) IsExpired(t *Transfer) bool {
 }
 
 func (s *Store) TouchTransfer(id string) error {
-	_, err := s.db.Exec(`UPDATE transfers SET updated_at=? WHERE id=?`, s.clock().Unix(), id)
+	now := s.clock().Unix()
+	_, err := s.db.Exec(`UPDATE transfers SET updated_at=?, expires_at=CASE WHEN status='uploading' AND expiry_hours IS NOT NULL THEN ? + 86400 ELSE expires_at END WHERE id=?`, now, now, id)
 	return err
 }
 
@@ -239,7 +271,10 @@ func (s *Store) AddPart(transferID string, partNo int, storedSize int64, sha256H
 		VALUES (?,?,?,?,?)`, transferID, partNo, storedSize, sha256Hex, path); err != nil {
 		return err
 	}
-	res, err := tx.Exec(`UPDATE transfers SET updated_at=? WHERE id=?`, s.clock().Unix(), transferID)
+	now := s.clock().Unix()
+	res, err := tx.Exec(`UPDATE transfers SET updated_at=?,
+		expires_at=CASE WHEN status='uploading' AND expiry_hours IS NOT NULL THEN ? + 86400 ELSE expires_at END
+		WHERE id=?`, now, now, transferID)
 	if err != nil {
 		return err
 	}
@@ -266,10 +301,11 @@ func (s *Store) CompleteTransfer(id string, manifest []byte, totalSize int64, et
 		return err
 	}
 	defer tx.Rollback()
+	now := s.clock().Unix()
 	res, err := tx.Exec(`UPDATE transfers
-		SET status='ready', manifest=?, manifest_size=?, size=?, etag=?, updated_at=?
+		SET status='ready', manifest=?, manifest_size=?, size=?, etag=?, updated_at=?, expires_at=CASE WHEN expiry_hours IS NOT NULL THEN ? + expiry_hours*3600 ELSE expires_at END
 		WHERE id=? AND status='uploading'`,
-		manifest, len(manifest), totalSize, etag, s.clock().Unix(), id)
+		manifest, len(manifest), totalSize, etag, now, now, id)
 	if err != nil {
 		return err
 	}
@@ -582,7 +618,7 @@ const (
 
 // transferMetaColumns excludes the encrypted manifest BLOB and token hash so
 // metadata listings never load or retain transfer secrets/large payloads.
-const transferMetaColumns = `id,compression_mode,count,expiry_days,created_at,updated_at,expires_at,status,manifest_size,size,etag,download_count,download_limit`
+const transferMetaColumns = `id,compression_mode,count,expiry_days,COALESCE(expiry_hours,0),created_at,updated_at,expires_at,status,manifest_size,size,etag,download_count,download_limit`
 
 // TransferSummary is the metadata-only projection used by bounded admin
 // listings. It deliberately omits Manifest and TokenHash.
@@ -591,6 +627,7 @@ type TransferSummary struct {
 	CompressionMode string
 	Count           int
 	ExpiryDays      int
+	ExpiryHours     int
 	CreatedAt       int64
 	UpdatedAt       int64
 	ExpiresAt       int64
@@ -626,7 +663,7 @@ func (s *Store) ListTransferSummaries(limit, offset int) ([]TransferSummary, err
 		var t TransferSummary
 		var manifestSize, size sql.NullInt64
 		var etag sql.NullString
-		if err := rows.Scan(&t.ID, &t.CompressionMode, &t.Count, &t.ExpiryDays,
+		if err := rows.Scan(&t.ID, &t.CompressionMode, &t.Count, &t.ExpiryDays, &t.ExpiryHours,
 			&t.CreatedAt, &t.UpdatedAt, &t.ExpiresAt, &t.Status,
 			&manifestSize, &size, &etag, &t.DownloadCount, &t.DownloadLimit); err != nil {
 			return nil, err

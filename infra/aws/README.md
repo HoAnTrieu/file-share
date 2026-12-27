@@ -47,4 +47,23 @@ AMI later.
    disk and use a consistent backup if rollback requires one.
 6. At the end, record the approved decision on the data volume and snapshots.
    Removing a stack does not remove a retained data volume. An idle Elastic IP
-   or retained disk can still create charges.
+  or retained disk can still create charges.
+
+## First hourly release: operational boundaries
+
+- The preflight found an empty application directory on the retained disk.
+  There was no previous AWS application image or database. The first startup
+  creates `rc5-e2ee-v2`. **Do not roll back to rc.5.3 or mount the CasaOS
+  directory here.** The migration preserves v1 timestamps but the old binary
+  cannot read v2. On failure close web ingress (`PublicWeb=false`), stop
+  `transfer-aws`, retain EBS and repair forward. Future rollbacks require a
+  verified v2-compatible image and a consistent backup before schema changes.
+- The entire dedicated EC2 host is trusted, including local processes:
+  only the operator via Systems Manager and the two reviewed services may
+  run here. Caddy replaces incoming forwarded addresses and is the only
+  public listener. Loopback is not authentication: a local process could
+  forge forwarding headers. Do not add untrusted users or workloads; change
+  the proxy trust boundary first if this host becomes multi-tenant.
+- `PublicWeb` defaults to `false`; setting it to `true` adds only the
+  two public TCP rules on the dedicated instance. See [deployment and
+  renewal](deploy-renewal.md) and [benchmark handoff](../../docs/benchmarks/aws-short-time-agent.md).

@@ -6,7 +6,40 @@ Metadata:
 Parameters:
   ImageId:
     Type: AWS::EC2::Image::Id
+  PublicWeb:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['false', 'true']
+    Description: Enable the public Caddy endpoint only after private TLS and E2EE checks.
+Conditions:
+  WebReady: !Equals [!Ref PublicWeb, 'true']
 Resources:
+  WebRedirect:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: WebReady
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Redirect HTTP to the certified hostname on this dedicated web host.
+        must: Serve redirects only, never application data over HTTP.
+    Properties:
+      GroupId: !GetAtt HostFirewall.GroupId
+      IpProtocol: tcp
+      FromPort: 80
+      ToPort: 80
+      CidrIp: 0.0.0.0/0
+  WebTLS:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: WebReady
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Serve the public DNS-only HTTPS endpoint directly from Caddy.
+        must: Keep HostFirewall dedicated to this host and the app bound to loopback.
+    Properties:
+      GroupId: !GetAtt HostFirewall.GroupId
+      IpProtocol: tcp
+      FromPort: 443
+      ToPort: 443
+      CidrIp: 0.0.0.0/0
   Network:
     Type: AWS::EC2::VPC
     Properties:

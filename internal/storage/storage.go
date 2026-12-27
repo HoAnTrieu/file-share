@@ -20,7 +20,7 @@ const (
 	StaleUploadAge   = 24 * time.Hour
 	CleanupInterval  = 30 * time.Minute
 	FreeSpaceReserve = int64(200 * 1024 * 1024)
-	schemaVersion    = "rc5-e2ee-v1"
+	schemaVersion    = "rc5-e2ee-v2"
 )
 
 var ErrInvalidExpiry = errors.New("expiryDays must be 1, 3 or 7")
@@ -134,7 +134,7 @@ func checkSchema(path string) error {
 	}
 	var version string
 	err = db.QueryRow(`SELECT value FROM schema_meta WHERE key='schema'`).Scan(&version)
-	if errors.Is(err, sql.ErrNoRows) || err == nil && version != schemaVersion {
+	if errors.Is(err, sql.ErrNoRows) || err == nil && version != schemaVersion && version != "rc5-e2ee-v1" {
 		return errors.New("incompatible upload database: use a fresh data directory for rc.5; keep the old volume separate")
 	}
 	if err != nil {
@@ -154,7 +154,6 @@ func migrate(db *sql.DB) error {
 			key TEXT PRIMARY KEY,
 			value TEXT NOT NULL
 		);`,
-		`INSERT OR IGNORE INTO schema_meta (key,value) VALUES ('schema','` + schemaVersion + `');`,
 		`CREATE TABLE IF NOT EXISTS transfers (
 			id TEXT PRIMARY KEY,
 			token_hash TEXT NOT NULL,
@@ -188,6 +187,18 @@ func migrate(db *sql.DB) error {
 		if _, err := tx.Exec(s); err != nil {
 			return err
 		}
+	}
+	var hasHours int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('transfers') WHERE name='expiry_hours'`).Scan(&hasHours); err != nil {
+		return err
+	}
+	if hasHours == 0 {
+		if _, err := tx.Exec(`ALTER TABLE transfers ADD COLUMN expiry_hours INTEGER`); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(`INSERT INTO schema_meta(key,value) VALUES('schema',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, schemaVersion); err != nil {
+		return err
 	}
 	return tx.Commit()
 }

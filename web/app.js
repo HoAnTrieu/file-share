@@ -77,7 +77,10 @@ class UploadError extends Error {
 // ---------------------------------------------------------------------------
 let selectedFile = null;
 let activeRun = null;
+let uploadPolicy = null;
+let policyError = null;
 let expiryDays = 7;
+let expiryHours = null;
 let queueCtl = null;
 let queueWaitReject = null;
 let capabilityWarningKind = null;
@@ -132,6 +135,18 @@ function setCapabilityWarning(kind, text) {
 function showSecurityWarning(status) {
   setCapabilityWarning("security", status.message);
   $("uploadBtn").disabled = true;
+}
+
+function showPolicyWarning(message) {
+  if (capabilityWarningKind === "security") return;
+  setCapabilityWarning("policy", message);
+  $("uploadBtn").disabled = true;
+}
+
+function clearPolicyWarning() {
+  if (capabilityWarningKind === "policy") {
+    setCapabilityWarning(null, "");
+  }
 }
 
 function showRecoveryWarning(lost) {
@@ -248,12 +263,14 @@ function validateFileMeta(f) {
   if (!Number.isFinite(f.size) || f.size < 1) {
     throw new UploadError("file", "FILE EMPTY - NOT SUPPORTED");
   }
-  if (f.size > MAX_FILE) {
-    throw new UploadError("file", "FILE TOO LARGE (>10 GB)");
+  const maxFileBytes = uploadPolicy ? uploadPolicy.maxFileBytes : MAX_FILE;
+  const maxParts = uploadPolicy ? uploadPolicy.maxParts : MAX_PARTS;
+  if (f.size > maxFileBytes) {
+    throw new UploadError("file", `FILE TOO LARGE (>${formatLimitLabel(maxFileBytes, uploadPolicy ? uploadPolicy.mode : "days")})`);
   }
   const count = Math.ceil(f.size / PART_SIZE);
-  if (count < 1 || count > MAX_PARTS) {
-    throw new UploadError("file", "TOO MANY PARTS (MAX 2560)");
+  if (count < 1 || count > maxParts) {
+    throw new UploadError("file", `TOO MANY PARTS (MAX ${maxParts})`);
   }
   if (!isSafeName(f.name)) {
     throw new UploadError("file", "UNSUPPORTED FILE NAME");
@@ -438,7 +455,7 @@ async function refreshStatus(ctx, signal = ctx.run.signal) {
   let res;
   for (let attempt = 1; ; attempt++) {
     checkAbort(signal);
-    if (isExpiredNow(state.expiresAt)) throw new UploadError("expired", MSG_EXPIRED);
+    if (state.v !== 2 && isExpiredNow(state.expiresAt)) throw new UploadError("expired", MSG_EXPIRED);
     try {
       res = await requestJSON(signal, "GET", `/api/uploads/${encodeURIComponent(state.id)}`,
         { headers: { "X-Write-Token": state.writeToken } }, 15000);
@@ -644,8 +661,8 @@ function serializeState(state) {
     const p = state.parts[key];
     parts[key] = { storedSize: p.storedSize, sha256: p.sha256, encoding: p.encoding };
   }
-  return {
-    v: 1,
+  const out = {
+    v: state.v,
     id: state.id,
     secret: bytesToB64url(state.secret),
     writeToken: state.writeToken,
@@ -653,7 +670,6 @@ function serializeState(state) {
     totalParts: state.totalParts,
     compressionMode: state.compressionMode,
     expiresAt: state.expiresAt,
-    expiryDays: state.expiryDays,
     name: state.name,
     mime: state.mime,
     size: state.size,
@@ -664,6 +680,9 @@ function serializeState(state) {
     manifest: state.manifest ? bytesToB64url(state.manifest) : null,
     ticket: state.ticket,
   };
+  if (state.v === 2) out.expiryHours = state.expiryHours;
+  else out.expiryDays = state.expiryDays;
+  return out;
 }
 
 function validateStoredPart(value, totalParts) {
@@ -685,12 +704,14 @@ function validateStoredPart(value, totalParts) {
 }
 
 function runtimeStateFromLoaded(raw) {
-  if (!isPlainObject(raw) || raw.v !== 1 || !isCanonicalId(raw.id) ||
+  const isV1 = isPlainObject(raw) && raw.v === 1 && Number.isInteger(raw.expiryDays) && raw.expiryDays > 0;
+  const isV2 = isPlainObject(raw) && raw.v === 2 && Number.isInteger(raw.expiryHours) && raw.expiryHours > 0;
+  if ((!isV1 && !isV2) || !isCanonicalId(raw.id) ||
       !isWriteToken(raw.writeToken) || raw.chunkSize !== PART_SIZE ||
       !Number.isInteger(raw.totalParts) || raw.totalParts < 1 || raw.totalParts > MAX_PARTS ||
       !["off", "auto", "force"].includes(raw.compressionMode) ||
       !Number.isInteger(raw.expiresAt) || raw.expiresAt <= 0 ||
-      ![1, 3, 7].includes(raw.expiryDays) || !isSafeName(raw.name) ||
+      !isSafeName(raw.name) ||
       typeof raw.mime !== "string" || raw.mime.length > 255 ||
       /[\u0000-\u001f\u007f]/.test(raw.mime) ||
       !Number.isSafeInteger(raw.size) || raw.size < 1 || raw.size > MAX_FILE ||
@@ -715,8 +736,8 @@ function runtimeStateFromLoaded(raw) {
     if (!Number.isInteger(n) || n < 1 || n > raw.totalParts) throw new Error("session corrupt");
     parts[key] = validateStoredPart(raw.parts[key], raw.totalParts);
   }
-  return {
-    v: 1,
+  const out = {
+    v: raw.v,
     id: raw.id,
     secret,
     writeToken: raw.writeToken,
@@ -724,7 +745,6 @@ function runtimeStateFromLoaded(raw) {
     totalParts: raw.totalParts,
     compressionMode: raw.compressionMode,
     expiresAt: raw.expiresAt,
-    expiryDays: raw.expiryDays,
     name: raw.name,
     mime: raw.mime,
     size: raw.size,
@@ -735,6 +755,18 @@ function runtimeStateFromLoaded(raw) {
     manifest,
     ticket: raw.ticket,
   };
+  if (raw.v === 2) out.expiryHours = raw.expiryHours;
+  else out.expiryDays = raw.expiryDays;
+  return out;
+}
+
+function isRecoveryPolicyCompatible(state) {
+  if (!uploadPolicy || !state) return false;
+  if (state.size > uploadPolicy.maxFileBytes || state.totalParts > uploadPolicy.maxParts) return false;
+  if (uploadPolicy.mode === "hours") {
+    return state.v === 2 && uploadPolicy.choices.includes(state.expiryHours);
+  }
+  return state.v === 1 && uploadPolicy.choices.includes(state.expiryDays);
 }
 
 function isMatchingState(state, meta, originalSha256) {
@@ -930,13 +962,18 @@ async function initSealPool(ctx) {
 // ---------------------------------------------------------------------------
 function validateStatusData(ctx, data) {
   const state = ctx.state;
+  const expiresOk = Number.isInteger(data.expiresAt) && data.expiresAt > 0 &&
+    (state.v === 2 ? true : data.expiresAt === state.expiresAt);
   if (!isPlainObject(data) || data.uploadId !== state.id ||
       (data.status !== "uploading" && data.status !== "ready") ||
       data.totalParts !== state.totalParts ||
       data.compressionMode !== state.compressionMode ||
-      !Number.isInteger(data.expiresAt) || data.expiresAt !== state.expiresAt ||
+      !expiresOk ||
       !Array.isArray(data.parts)) {
     throw new UploadError("verify", MSG_VERIFY);
+  }
+  if (state.v === 2 && data.expiresAt !== state.expiresAt) {
+    state.expiresAt = data.expiresAt;
   }
   const serverParts = new Map();
   for (const p of data.parts) {
@@ -1104,7 +1141,7 @@ async function sendPartWithRetry(ctx, n, body, signal) {
   const url = `/api/uploads/${encodeURIComponent(state.id)}/parts/${n}`;
   for (;;) {
     checkAbort(signal);
-    if (isExpiredNow(state.expiresAt)) throw new UploadError("expired", MSG_EXPIRED);
+    if (state.v !== 2 && isExpiredNow(state.expiresAt)) throw new UploadError("expired", MSG_EXPIRED);
     if (!isCanonicalId(ctx.ticket)) throw new UploadError("request", "QUEUE RESPONSE INVALID");
     attempt++;
     const headers = {
@@ -1263,7 +1300,7 @@ async function uploadPipeline(ctx) {
   try {
     for (let n = 1; n <= total; n++) {
       if (internal.signal.aborted) break;
-      if (isExpiredNow(state.expiresAt)) { fail(new UploadError("expired", MSG_EXPIRED)); break; }
+      if (state.v !== 2 && isExpiredNow(state.expiresAt)) { fail(new UploadError("expired", MSG_EXPIRED)); break; }
       await sem.acquire();
       if (internal.signal.aborted) { sem.release(); break; }
       const range = partRangeFor(n, state);
@@ -1344,7 +1381,7 @@ async function postCompleteWithRetry(ctx, manifestBytes) {
   const url = `/api/uploads/${encodeURIComponent(state.id)}/complete`;
   for (;;) {
     checkAbort(run.signal);
-    if (isExpiredNow(state.expiresAt)) throw new UploadError("expired", MSG_EXPIRED);
+    if (state.v !== 2 && isExpiredNow(state.expiresAt)) throw new UploadError("expired", MSG_EXPIRED);
     if (!isCanonicalId(ctx.ticket)) throw new UploadError("request", "QUEUE RESPONSE INVALID");
     attempt++;
     const headers = {
@@ -1538,13 +1575,15 @@ async function runLockedUpload(ctx, fn) {
 }
 
 async function createUpload(run, file, meta) {
+  const payload = {
+    version: VERSION,
+    count: meta.count,
+  };
+  if (run.policyMode === "hours") payload.expiryHours = run.expiryHours;
+  else payload.expiryDays = run.expiryDays;
   const res = await requestJSON(run.signal, "POST", "/api/uploads", {
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      version: VERSION,
-      count: meta.count,
-      expiryDays: run.expiryDays,
-    }),
+    body: JSON.stringify(payload),
   }, 15000);
   if (!res.ok) {
     if (res.status === 400) throw new UploadError("request", "UPLOAD REQUEST REJECTED");
@@ -1575,9 +1614,9 @@ async function createUpload(run, file, meta) {
   return data;
 }
 
-function buildFreshState(created, meta, originalSha256, secret, days) {
-  return {
-    v: 1,
+function buildFreshState(created, meta, originalSha256, secret, run) {
+  const state = {
+    v: run.policyMode === "hours" ? 2 : 1,
     id: created.uploadId,
     secret,
     writeToken: created.writeToken,
@@ -1585,7 +1624,6 @@ function buildFreshState(created, meta, originalSha256, secret, days) {
     totalParts: created.totalParts,
     compressionMode: created.compressionMode,
     expiresAt: created.expiresAt,
-    expiryDays: days,
     name: meta.name,
     mime: meta.mime,
     size: meta.size,
@@ -1596,6 +1634,9 @@ function buildFreshState(created, meta, originalSha256, secret, days) {
     manifest: null,
     ticket: "",
   };
+  if (run.policyMode === "hours") state.expiryHours = run.expiryHours;
+  else state.expiryDays = run.expiryDays;
+  return state;
 }
 
 async function performUploadSession(ctx) {
@@ -1610,7 +1651,10 @@ async function performUploadSession(ctx) {
   }
   ctx.phase = "VERIFYING";
   renderUploadProgress(ctx);
-  await postCompleteWithRetry(ctx, ctx.state.manifest);
+  const completeData = await postCompleteWithRetry(ctx, ctx.state.manifest);
+  if (completeData && Number.isInteger(completeData.expiresAt) && completeData.expiresAt > 0) {
+    ctx.state.expiresAt = completeData.expiresAt;
+  }
   ctx.serverCompleted = true;
   ctx.completed = true;
   renderUploadProgress(ctx, "DONE");
@@ -1675,12 +1719,20 @@ async function uploadFlow(run, file) {
         await deleteLocalRecovery(match.id);
         throw new UploadError("verify", MSG_VERIFY);
       }
-      if (isExpiredNow(state.expiresAt)) {
+      if (state.v !== 2 && isExpiredNow(state.expiresAt)) {
         await deleteLocalRecovery(match.id);
         throw new UploadError("expired", MSG_EXPIRED);
       }
-      syncExpiryChoice(state.expiryDays);
-      run.expiryDays = state.expiryDays;
+      if (!isRecoveryPolicyCompatible(state)) {
+        throw new UploadError("policy_mismatch", "SAVED UPLOAD POLICY CHANGED - START A NEW UPLOAD");
+      }
+      if (state.v === 2) {
+        syncExpiryChoice(state.expiryHours);
+        run.expiryHours = state.expiryHours;
+      } else {
+        syncExpiryChoice(state.expiryDays);
+        run.expiryDays = state.expiryDays;
+      }
       const ctx = makeContext(run, state, file, hashWorker, true);
       run.ctx = ctx;
       await runLockedUpload(ctx, async () => { await performResume(ctx); });
@@ -1690,7 +1742,7 @@ async function uploadFlow(run, file) {
   const created = await createUpload(run, file, meta);
   const secret = new Uint8Array(32);
   crypto.getRandomValues(secret);
-  const state = buildFreshState(created, meta, originalSha256, secret, run.expiryDays);
+  const state = buildFreshState(created, meta, originalSha256, secret, run);
   const q = validateQueue(created.queue);
   state.ticket = q.ticketId;
   run.uploadId = state.id;
@@ -1717,6 +1769,11 @@ function selectFile(f) {
   if (!st.ok) {
     showSecurityWarning(st);
     toast(st.message.split(" — ")[0]);
+    return;
+  }
+  if (!uploadPolicy) {
+    showPolicyWarning(policyError || "POLICY UNAVAILABLE — COULD NOT LOAD SERVER UPLOAD POLICY. RELOAD TO RETRY.");
+    toast("UPLOAD POLICY UNAVAILABLE");
     return;
   }
   RC5.showDigest();
@@ -1752,12 +1809,19 @@ async function startUpload() {
     toast("ENCRYPTED UPLOAD BLOCKED");
     return;
   }
+  if (!uploadPolicy) {
+    showPolicyWarning(policyError || "POLICY UNAVAILABLE — COULD NOT LOAD SERVER UPLOAD POLICY. RELOAD TO RETRY.");
+    toast("UPLOAD POLICY UNAVAILABLE");
+    return;
+  }
   const controller = new AbortController();
   const run = {
     controller,
     signal: controller.signal,
     file: selectedFile,
-    expiryDays,
+    policyMode: uploadPolicy.mode,
+    expiryDays: uploadPolicy.mode === "days" ? expiryDays : null,
+    expiryHours: uploadPolicy.mode === "hours" ? expiryHours : null,
     uploadId: null,
     ticket: null,
     ctx: null,
@@ -1841,23 +1905,120 @@ fileInput.addEventListener("change", () => {
   if (fileInput.files && fileInput.files[0]) selectFile(fileInput.files[0]);
 });
 
-function syncExpiryChoice(days) {
-  if (![1, 3, 7].includes(days)) return;
-  expiryDays = days;
-  document.querySelectorAll(".seg[data-days]").forEach((b) => {
-    const on = parseInt(b.dataset.days, 10) === days;
+function formatLimitLabel(bytes, mode) {
+  const gib = 1024 * 1024 * 1024;
+  if (bytes >= gib && bytes % gib === 0) {
+    return `${bytes / gib} ${mode === "hours" ? "GiB" : "GB"}`;
+  }
+  return formatBytes(bytes);
+}
+
+function formatExpiryUnit(value, mode) {
+  const unit = mode === "hours" ? "hour" : "day";
+  return `${value} ${unit}${value === 1 ? "" : "s"}`;
+}
+
+function validatePolicy(raw) {
+  if (!isPlainObject(raw)) throw new Error("invalid policy");
+  if (!Number.isSafeInteger(raw.maxFileBytes) || raw.maxFileBytes < 1) {
+    throw new Error("invalid maxFileBytes");
+  }
+  const maxParts = Math.ceil(raw.maxFileBytes / PART_SIZE);
+  if (maxParts < 1 || maxParts > MAX_PARTS) {
+    throw new Error("invalid maxParts");
+  }
+  const hasHours = Array.isArray(raw.expiryHours);
+  const hasDays = Array.isArray(raw.expiryDays);
+  if (hasHours === hasDays) throw new Error("invalid expiry mode");
+
+  const mode = hasHours ? "hours" : "days";
+  const choices = hasHours ? raw.expiryHours : raw.expiryDays;
+  const def = hasHours ? raw.defaultExpiryHours : raw.defaultExpiryDays;
+  if (choices.length === 0 || !choices.every((v) => Number.isInteger(v) && v > 0)) {
+    throw new Error("invalid expiry choices");
+  }
+  if (!Number.isInteger(def) || !choices.includes(def)) {
+    throw new Error("invalid default expiry");
+  }
+  return {
+    mode,
+    maxFileBytes: raw.maxFileBytes,
+    maxParts,
+    choices: choices.slice(),
+    defaultChoice: def,
+  };
+}
+
+function updatePolicyCopy(policy, selectedValue) {
+  const limitLabel = formatLimitLabel(policy.maxFileBytes, policy.mode);
+  const sub = document.querySelector(".sub");
+  if (sub) {
+    sub.textContent = `No sign-up. Up to ${limitLabel}. Link expires in ${formatExpiryUnit(selectedValue, policy.mode)}. Possession = access.`;
+  }
+  const hint = $("dropHint");
+  if (hint) {
+    hint.textContent = `or choose a file — max ${limitLabel}, one file only`;
+  }
+}
+
+function syncExpiryChoice(value) {
+  if (!uploadPolicy || !uploadPolicy.choices.includes(value)) return;
+  if (uploadPolicy.mode === "hours") expiryHours = value;
+  else expiryDays = value;
+  const attr = uploadPolicy.mode === "hours" ? "data-hours" : "data-days";
+  document.querySelectorAll(`#expiryRow .seg[${attr}]`).forEach((b) => {
+    const on = parseInt(b.getAttribute(attr), 10) === value;
     b.classList.toggle("active", on);
     b.setAttribute("aria-pressed", on ? "true" : "false");
   });
+  updatePolicyCopy(uploadPolicy, value);
 }
 
-// Expiry choice: 1, 3 or 7 days. The server validates the value again.
-document.querySelectorAll(".seg[data-days]").forEach((btn) => {
-  btn.addEventListener("click", () => {
-    syncExpiryChoice(parseInt(btn.dataset.days, 10));
-    if (window.AudioEngine) AudioEngine.sfx("click");
-  });
-});
+function applyPolicyToUI(policy) {
+  const row = $("expiryRow");
+  if (row) {
+    row.textContent = "";
+    const label = document.createElement("span");
+    label.className = "expiry-label";
+    label.textContent = "EXPIRES IN";
+    row.appendChild(label);
+    const attr = policy.mode === "hours" ? "data-hours" : "data-days";
+    const unit = policy.mode === "hours" ? "HOUR" : "DAY";
+    for (const val of policy.choices) {
+      const btn = document.createElement("button");
+      btn.className = "seg";
+      btn.type = "button";
+      btn.setAttribute(attr, String(val));
+      btn.setAttribute("aria-pressed", "false");
+      btn.textContent = `[ ${val} ${unit}${val === 1 ? "" : "S"} ]`;
+      btn.addEventListener("click", () => {
+        syncExpiryChoice(val);
+        if (window.AudioEngine) AudioEngine.sfx("click");
+      });
+      row.appendChild(btn);
+    }
+  }
+  syncExpiryChoice(policy.defaultChoice);
+}
+
+async function loadPolicy() {
+  try {
+    const res = await fetch("/api/policy", { cache: "no-store" });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const raw = await res.json();
+    const policy = validatePolicy(raw);
+    uploadPolicy = policy;
+    policyError = null;
+    clearPolicyWarning();
+    applyPolicyToUI(policy);
+    return policy;
+  } catch (e) {
+    uploadPolicy = null;
+    policyError = "POLICY UNAVAILABLE — COULD NOT LOAD SERVER UPLOAD POLICY. RELOAD TO RETRY.";
+    showPolicyWarning(policyError);
+    return null;
+  }
+}
 
 $("uploadBtn").addEventListener("click", startUpload);
 $("cancelBtn").addEventListener("click", cancelUpload);
@@ -1943,5 +2104,6 @@ async function initSecurityAndRecovery() {
   }
   if (!recoveryOk) showRecoveryWarning(false);
   else clearRecoveryWarningIfOnly();
+  await loadPolicy();
 }
 initSecurityAndRecovery();

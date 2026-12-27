@@ -30,19 +30,16 @@
   <div class="panel" id="capabilityWarning" role="alert" style="display:none; border-color:var(--danger); white-space:pre-line"></div>
 
   <h1 class="glitch" data-text="SEND ONE FILE FAST.">SEND ONE FILE FAST.</h1>
-  <div class="sub">No sign-up. Up to 10 GB. Link expires in 7 days. Possession = access.</div>
+  <div class="sub">No sign-up. Possession = access.</div>
 
   <button class="drop" id="drop" type="button" aria-describedby="dropHint">
     <span class="big">[ DROP ONE FILE HERE ]</span>
-    <span class="hint" id="dropHint">or choose a file — max 10 GB, one file only</span>
+    <span class="hint" id="dropHint">or choose a file — one file only</span>
   </button>
   <input type="file" id="fileInput" hidden />
 
   <div class="expiry" id="expiryRow" role="group" aria-label="Link expiry">
     <span class="muted">LINK EXPIRES:</span>
-    <button class="seg" type="button" data-days="1" aria-pressed="false">[ 1 DAY ]</button>
-    <button class="seg" type="button" data-days="3" aria-pressed="false">[ 3 DAYS ]</button>
-    <button class="seg active" type="button" data-days="7" aria-pressed="true">[ 7 DAYS ]</button>
   </div>
 
   <div class="panel" id="filePanel" style="display:none">

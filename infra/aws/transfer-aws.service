@@ -1,0 +1,26 @@
+[Unit]
+Description=TRANSFER.EXE AWS application and Caddy runtime
+Requires=docker.service
+After=docker.service
+RequiresMountsFor=/srv/transfer-data
+ConditionPathExists=/etc/transfer-aws.env
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/transfer/infra/aws
+EnvironmentFile=/etc/transfer-aws.env
+ExecStartPre=/usr/bin/mountpoint -q /srv/transfer-data
+ExecStartPre=/bin/sh -ec 'test "$(findmnt -n -o UUID -M /srv/transfer-data)" = b003f184-ae28-4031-ab4e-92a1dfedb7c1'
+ExecStartPre=/usr/bin/test -d /srv/transfer-data/data
+ExecStartPre=/bin/sh -ec 'test "$(stat -c %%u:%%g:%%a /srv/transfer-data/data)" = 65532:65532:700'
+ExecStartPre=/usr/bin/test -s /srv/transfer-data/tls/caddy/fullchain.pem
+ExecStartPre=/usr/bin/test -s /srv/transfer-data/tls/caddy/privkey.pem
+ExecStartPre=/bin/sh -ec 'test "$(stat -c %%u:%%g:%%a /srv/transfer-data/tls/caddy/privkey.pem)" = 0:0:600'
+ExecStart=/usr/bin/docker compose -f docker-compose.aws.yml up --abort-on-container-exit --no-build
+ExecStop=/usr/bin/docker compose -f docker-compose.aws.yml down
+Restart=always
+RestartSec=10
+TimeoutStartSec=0
+
+[Install]
+WantedBy=multi-user.target

@@ -145,6 +145,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/assets/", noCache(http.StripPrefix("/assets/", fileSrv)))
 	// API...
 	mux.HandleFunc("/api/uploads", s.handleUploads)
+	mux.HandleFunc("/api/policy", s.handlePolicy)
 	mux.HandleFunc("/api/uploads/", s.handleUploadByID)
 	mux.HandleFunc("/api/downloads/", s.handleDownload)
 	mux.HandleFunc("/api/queue/status", s.handleQueueStatus)
@@ -321,12 +322,12 @@ func (s *Server) handleAdminUploads(w http.ResponseWriter, r *http.Request) {
 			"compressionMode": t.CompressionMode,
 			"size":            t.Size,
 			"expiresAt":       t.ExpiresAt,
-			"expiryDays":      t.ExpiryDays,
 			"createdAt":       t.CreatedAt,
 			"updatedAt":       t.UpdatedAt,
 			"downloads":       t.DownloadCount,
 			"downloadLimit":   t.DownloadLimit,
 		})
+		setExpiryUnit(out[len(out)-1], t.ExpiryDays, t.ExpiryHours)
 	}
 	writeJSON(w, 200, out)
 }
