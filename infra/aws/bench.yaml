@@ -1,0 +1,136 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Isolated Singapore EC2 benchmark host for TRANSFER.EXE; no inbound rules during bootstrap.
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+Parameters:
+  ImageId:
+    Type: AWS::EC2::Image::Id
+Resources:
+  Network:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.42.0.0/24
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+  Gateway:
+    Type: AWS::EC2::InternetGateway
+  GatewayLink:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Network
+      InternetGatewayId: !Ref Gateway
+  Subnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Network
+      AvailabilityZone: !Sub '${AWS::Region}a'
+      CidrBlock: 10.42.0.0/26
+      MapPublicIpOnLaunch: false
+  RouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Network
+  InternetRoute:
+    Type: AWS::EC2::Route
+    DependsOn: GatewayLink
+    Properties:
+      RouteTableId: !Ref RouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref Gateway
+  SubnetRoute:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref Subnet
+      RouteTableId: !Ref RouteTable
+  HostFirewall:
+    Type: AWS::EC2::SecurityGroup
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Bootstrap through outbound Systems Manager before enabling web traffic.
+        must: Do not expose SSH, port 18080, or administrative endpoints.
+    Properties:
+      GroupDescription: TRANSFER benchmark host, no inbound during bootstrap
+      VpcId: !Ref Network
+  SessionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore'
+  HostProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref SessionRole
+  Host:
+    Type: AWS::EC2::Instance
+    DependsOn: InternetRoute
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Run the same linux/amd64 application architecture as CasaOS on a single host.
+        must: Keep application data on the separate volume; do not expose instance metadata to the app.
+    Properties:
+      ImageId: !Ref ImageId
+      InstanceType: t3.small
+      SubnetId: !Ref Subnet
+      SecurityGroupIds:
+        - !Ref HostFirewall
+      IamInstanceProfile: !Ref HostProfile
+      CreditSpecification:
+        CPUCredits: standard
+      MetadataOptions:
+        HttpTokens: required
+        HttpPutResponseHopLimit: 1
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs:
+            VolumeType: gp3
+            VolumeSize: 12
+            Encrypted: true
+            DeleteOnTermination: true
+      Tags:
+        - Key: Name
+          Value: !Ref AWS::StackName
+  PublicIp:
+    Type: AWS::EC2::EIP
+    DependsOn: GatewayLink
+    Properties:
+      Domain: vpc
+  PublicIpBinding:
+    Type: AWS::EC2::EIPAssociation
+    Properties:
+      AllocationId: !GetAtt PublicIp.AllocationId
+      InstanceId: !Ref Host
+  DataDisk:
+    Type: AWS::EC2::Volume
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Keep SQLite and encrypted blobs across instance or container replacements.
+        must: Identify the EBS volume before mounting; never format an existing filesystem.
+    Properties:
+      AvailabilityZone: !GetAtt Host.AvailabilityZone
+      VolumeType: gp3
+      Size: 38
+      Encrypted: true
+  DataAttachment:
+    Type: AWS::EC2::VolumeAttachment
+    Properties:
+      Device: /dev/sdf
+      InstanceId: !Ref Host
+      VolumeId: !Ref DataDisk
+Outputs:
+  PublicIPv4:
+    Value: !GetAtt PublicIp.PublicIp
+  InstanceId:
+    Value: !Ref Host
+  DataVolumeId:
+    Value: !Ref DataDisk
