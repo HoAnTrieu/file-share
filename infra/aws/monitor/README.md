@@ -16,4 +16,4 @@ python -B test_monitor.py
 .\Open.cmd
 ```
 
-Bản cài cục bộ ở `%LOCALAPPDATA%\TransferMonitor` độc lập với nhánh Git. Khi cập nhật, đóng cửa sổ rồi sao chép `monitor.py`, `Open.cmd` và `README.md` vào đó.
+Bản cài cục bộ ở `%LOCALAPPDATA%\TransferMonitor` độc lập với nhánh Git. Khi cập nhật, đóng cửa sổ rồi sao chép `monitor.py`, `cloud-pulse.ico`, `Open.cmd` và `README.md` vào đó. Lối tắt **TRANSFER AWS** trên Desktop dùng cùng biểu tượng `cloud-pulse.ico`.

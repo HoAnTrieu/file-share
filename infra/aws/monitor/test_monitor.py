@@ -1,10 +1,23 @@
 import unittest
+import sys
 import time
 import tkinter as tk
 from monitor import Monitor, rates, warnings
 
 
 class MonitorTest(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "win32", "Windows ICO")
+    def test_window_icon(self):
+        import ctypes
+        root = tk.Tk()
+        self.addCleanup(root.destroy)
+        root.attributes("-alpha", 0)
+        Monitor(root, live=False)
+        root.update()
+        hwnd = int(root.tk.call("wm", "frame", root._w), 16)
+        # On Windows Tk's getter can be empty even with a native ICO set.
+        self.assertTrue(ctypes.windll.user32.SendMessageW(hwnd, 0x007F, 1, 0))  # WM_GETICON
+
     def test_rates(self):
         a = [100, 50, 10, 20, 10]
         b = [200, 125, 1000010, 500020, 20]

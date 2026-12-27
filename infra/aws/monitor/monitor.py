@@ -1,5 +1,6 @@
 """Local Windows monitor. No network listener and no user-supplied remote commands."""
 import json
+from pathlib import Path
 import queue
 import threading
 import time
@@ -127,6 +128,9 @@ class Monitor:
     def __init__(self, root, live=True):
         self.root = root
         root.title("TRANSFER.EXE  •  AWS Singapore")
+        icon = Path(__file__).resolve().with_name("cloud-pulse.ico")
+        if icon.is_file() and root.tk.call("tk", "windowingsystem") == "win32":
+            root.iconbitmap(str(icon))
         root.configure(bg=PAPER)
         root.resizable(False, False)
         self.events = queue.Queue()
