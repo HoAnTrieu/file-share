@@ -28,4 +28,4 @@ Branch verified: `release/2.0.0-final`.
 - Physical free-space calculation retains existing best-effort behavior when OS free-space query fails; actual write errors continue through existing handlers.
 - Ready transfer accounting uses stored manifest and total ciphertext size; uploading commitment uses configured chunk size and maximum per-part overhead.
 
-Commit: pending.
+Commit: `3a1f0ff` (`Account commitments in storage admission errors`), following `0c5ccee` for serialized admission.
